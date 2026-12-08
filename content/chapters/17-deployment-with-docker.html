@@ -1,0 +1,774 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 6 · Ship it <span class="dot"></span> <span>Week 17</span></p>
+  <h1>Deployment with Docker</h1>
+  <p class="lede">CampusHub has been a process on your laptop for sixteen chapters. This chapter turns it into an artifact that runs identically on any machine with a container runtime: an image built once, a Compose stack with PostgreSQL and Redis, a release step that migrates the database before traffic arrives, and a pipeline that can put a specific commit into production — or take it back out.</p>
+  <ul class="meta-row">
+    <li>Chapter 17</li>
+    <li>Advanced</li>
+    <li>135 minutes</li>
+    <li>CampusHub v1.7</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Explain the difference between an image, a container and a process, and why "it works on my machine" stops being a category of bug.</li>
+    <li>Write a multi-stage Dockerfile that ships no compilers, no build cache and no root user.</li>
+    <li>Run CampusHub under Gunicorn with a configuration you can defend: worker count, threads, timeouts and restart behaviour.</li>
+    <li>Describe a Compose stack of web, worker, PostgreSQL and Redis, including health checks, startup ordering and named volumes.</li>
+    <li>Argue why migrations belong in a release step rather than a container entrypoint, and execute that step.</li>
+    <li>Build, tag and publish an image in CI, deploy an exact commit, and roll back to the previous one.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li><a href="#/c/11-settings-static-media-and-logging">Chapter 11</a> complete: the <code>config/settings/</code> package, <code>config.settings.production</code>, WhiteNoise and <code>.env.example</code> exist, and <code>check --deploy</code> is clean.</li>
+    <li><a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a> complete: CampusHub v1.6 passes <code>pytest</code>.</li>
+    <li>Docker Desktop (Windows, macOS) or Docker Engine plus the Compose plugin (Linux). Verify with <code>docker compose version</code>; you need v2.20 or newer.</li>
+    <li>Gunicorn is already in <code>requirements.txt</code> from Chapter 11. It does not run on Windows, which is why you develop with <code>runserver</code> and only ever run Gunicorn inside the Linux container.</li>
+  </ul>
+</section>
+
+<h2>An image is a filesystem; a container is a process</h2>
+
+<p>The vocabulary matters because most Docker mistakes are category errors. An <strong>image</strong> is an immutable, layered filesystem plus a command and some metadata. A <strong>container</strong> is one running process (plus its children) with that filesystem mounted, its own network namespace, and a writable layer that disappears when the process exits. A container is not a small virtual machine. There is no init system, no cron, no syslog daemon. If your process exits, the container is over.</p>
+
+<p>Three consequences follow, and all three change how you write the application.</p>
+
+<ul>
+  <li><strong>The filesystem is disposable.</strong> Anything you write inside the container is lost on the next deploy. Uploaded syllabi therefore live on a volume or in object storage; they are never left in the image.</li>
+  <li><strong>Logs must go to stdout and stderr.</strong> CampusHub's logging config from Chapter 11 already writes to a stream handler; the container runtime collects that stream. Writing to <code>/var/log/django.log</code> inside a container hides the log from everything that could read it.</li>
+  <li><strong>Signals matter.</strong> The runtime stops a container with <code>SIGTERM</code> and, after a grace period, <code>SIGKILL</code>. Gunicorn handles <code>SIGTERM</code> by finishing in-flight requests; a shell wrapper that does not <code>exec</code> its child swallows the signal and every deploy becomes a hard kill.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why the first process must be your server</p>
+  <p>PID 1 in a container has two unusual jobs: it must reap orphaned child processes, and it must forward signals. Python servers do neither by default, which is why <code>exec</code> in a shell entrypoint is not cosmetic. Without <code>exec</code>, PID 1 is <code>/bin/sh</code>, which ignores <code>SIGTERM</code> in many images; the runtime waits the full grace period and then kills Gunicorn mid-request. The visible symptom is a handful of 502s on every deploy. The fix is one word: <code>exec "$@"</code>. If you ever need real init behaviour, run <code>docker run --init</code> or use <code>tini</code>, but a single-process web container should not need it.</p>
+</div>
+
+<h2>Twelve factors, applied to CampusHub</h2>
+
+<p>The twelve-factor app is a 2011 list that survived because each item names a failure mode you will otherwise meet. Six of them matter for this chapter.</p>
+
+<table>
+  <thead>
+    <tr><th>Factor</th><th>What it means here</th><th>Where CampusHub does it</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Config</td><td>Everything that differs between environments comes from the environment</td><td><code>config/settings/</code> + <code>DJANGO_*</code> variables (Chapter 11)</td></tr>
+    <tr><td>Stateless processes</td><td>No request depends on a previous request hitting the same worker</td><td>Sessions in the database, cache in Redis, uploads on a volume</td></tr>
+    <tr><td>Port binding</td><td>The app exports a port; it does not rely on an external server to inject one</td><td>Gunicorn binds <code>0.0.0.0:8000</code></td></tr>
+    <tr><td>Disposability</td><td>Start fast, stop on <code>SIGTERM</code> without losing work</td><td>Gunicorn <code>graceful_timeout</code>, no migrations at boot</td></tr>
+    <tr><td>Dev/prod parity</td><td>The same Python, the same database engine, the same image</td><td>PostgreSQL 17 in Compose, the same image in CI and production</td></tr>
+    <tr><td>Logs</td><td>Write to stdout as an event stream</td><td><code>LOGGING</code> console handler, Gunicorn <code>accesslog = "-"</code></td></tr>
+  </tbody>
+</table>
+
+<p>The one place CampusHub deliberately breaks parity is the database: SQLite on your laptop, PostgreSQL in the container. That is acceptable only because Chapter 10's test suite runs against both in CI. If tests only ever ran on SQLite, the first PostgreSQL-specific bug — a case-insensitive lookup, a transaction isolation surprise, a <code>distinct</code> difference — would appear in production.</p>
+
+<h2>The shape of the deployed system</h2>
+
+<figure class="figure">
+<pre class="diagram">                    ┌───────────────────────────────┐
+   :443  ──────────▶ │ reverse proxy / TLS terminator│
+                    └───────────────┬───────────────┘
+                                    │ :8000 (HTTP)
+                    ┌───────────────▼───────────────┐
+                    │ web: gunicorn + Django        │
+                    │      N workers, 2 threads     │
+                    └───┬───────────────────────┬───┘
+           :5432        │                       │  :6379
+                    ┌───▼────────┐        ┌─────▼──────────┐
+                    │ db         │        │ redis          │
+                    │ postgres17 │        │ cache + broker │
+                    └────────────┘        └─────┬──────────┘
+                                                │
+                                        ┌───────▼────────┐
+                                        │ worker: celery │
+                                        └────────────────┘</pre>
+  <figcaption><b>Figure 1.</b> Four processes, one private network. Only the proxy is reachable from the internet; <code>web</code> is bound to loopback on the host so a local <code>curl</code> can still reach it.</figcaption>
+</figure>
+
+<p>Notice what is absent: there is no <code>collectstatic</code> container, no cron container, no separate static-file server. WhiteNoise serves the collected assets from inside the web process, which is correct up to a few hundred requests per second; beyond that you put a CDN in front and nothing else changes. Cron is Celery Beat, added when the schedule exists.</p>
+
+<h2>Build the image once</h2>
+
+<p>The Dockerfile below is two stages. The <strong>builder</strong> stage has a C compiler and headers, installs every wheel into a virtual environment, and is then thrown away. The <strong>runtime</strong> stage copies only that virtual environment and the source. The result is roughly 180 MB instead of 1.1 GB, and — more importantly — the compiler, <code>gcc</code>, <code>make</code> and <code>libpq-dev</code> are not present in the artifact you deploy, so vulnerabilities in them cannot be exploited there.</p>
+
+<div class="code" data-file="Dockerfile" data-lang="docker">
+<pre><code class="language-docker"># syntax=docker/dockerfile:1.7
+
+# ---------- builder: compilers and headers live here, and only here ----------
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN apt-get update \
+    &amp;&amp; apt-get install -y --no-install-recommends build-essential libpq-dev \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /build
+COPY requirements.txt .
+RUN pip install --upgrade pip &amp;&amp; pip install -r requirements.txt
+
+# ---------- runtime: no compiler, no pip cache, no root ----------
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    DJANGO_SETTINGS_MODULE=config.settings.production
+
+RUN groupadd --system --gid 1001 django \
+    &amp;&amp; useradd --system --uid 1001 --gid django --create-home django
+
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+COPY --chown=django:django . .
+
+# Build-time values are passed inline, so they never become image metadata.
+RUN mkdir -p /app/staticfiles /app/media \
+    &amp;&amp; DJANGO_SECRET_KEY=build-only-build-only-build-only-build-only-0000 \
+       DJANGO_ALLOWED_HOSTS=localhost \
+       python manage.py collectstatic --noinput \
+    &amp;&amp; chown -R django:django /app/staticfiles
+
+USER django
+EXPOSE 8000
+
+CMD ["gunicorn", "campus_hub.wsgi:application", "--config", "gunicorn.conf.py"]
+</code></pre>
+</div>
+
+<p>Four decisions in that file are worth defending out loud, because they are the ones an interviewer will ask about.</p>
+
+<ol>
+  <li><strong>Requirements are copied before the source.</strong> Docker caches each layer. As long as <code>requirements.txt</code> is unchanged, editing a view reuses the installed dependencies instead of reinstalling them, turning a 90-second build into a 3-second one.</li>
+  <li><strong>The virtual environment is copied between stages</strong> rather than reinstalled. A second <code>pip install</code> would need the compilers again, defeating the point of the split.</li>
+  <li><strong><code>collectstatic</code> runs at build time.</strong> Static assets change only when the code changes, so they belong in the image. Running it at start-up makes every container boot slower and lets two replicas write the same directory concurrently.</li>
+  <li><strong>Build-time settings are inline environment assignments on a single <code>RUN</code>.</strong> <code>config/settings/production.py</code> refuses to import without a secret key and an allowed host, so the build supplies obviously fake values. Putting them in <code>ENV</code> would bake them into the image for ever; putting real ones in a build argument would publish them in the image history.</li>
+</ol>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The build fails before it starts</p>
+  <p><code>django.core.exceptions.ImproperlyConfigured: Set DJANGO_ALLOWED_HOSTS to the exact hostnames this service answers on.</code> That is not a Docker problem: your own settings module is doing its job. The build needs <code>DJANGO_SECRET_KEY</code> (at least 50 characters) and <code>DJANGO_ALLOWED_HOSTS</code> even though it never connects to anything. Keep the fake values on the <code>RUN</code> line, and never "fix" this by loosening the check in <code>production.py</code> — that check has already prevented one production outage.</p>
+</div>
+
+<p>Keep the build context small with a <code>.dockerignore</code>. Without one, <code>docker build</code> uploads your virtual environment, database, media and Git history to the daemon on every build.</p>
+
+<div class="code" data-file=".dockerignore" data-lang="text">
+<pre><code class="language-text">.git
+.github
+.venv
+__pycache__
+*.py[cod]
+db.sqlite3
+*.sqlite3
+.env
+.env.*
+media
+staticfiles
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+docs
+README.md
+</code></pre>
+</div>
+
+<h2>Gunicorn: the numbers you have to choose</h2>
+
+<p>Gunicorn is a process manager for WSGI applications. A master process forks workers, each worker imports Django once and serves requests synchronously. The default configuration is not wrong so much as accidental, so put the decisions in a file where they can be reviewed.</p>
+
+<div class="code" data-file="gunicorn.conf.py" data-lang="python">
+<pre><code class="language-python">"""Gunicorn configuration for the container image."""
+
+import multiprocessing
+import os
+
+bind = "0.0.0.0:8000"
+workers = int(os.environ.get("WEB_CONCURRENCY", multiprocessing.cpu_count() * 2 + 1))
+threads = int(os.environ.get("WEB_THREADS", "2"))
+worker_class = "gthread"
+
+timeout = 30
+graceful_timeout = 30
+keepalive = 5
+
+max_requests = 1000
+max_requests_jitter = 100
+
+accesslog = "-"
+errorlog = "-"
+loglevel = os.environ.get("GUNICORN_LOG_LEVEL", "info")
+
+forwarded_allow_ips = "*"
+</code></pre>
+</div>
+
+<p><code>workers</code> defaults to twice the CPU count plus one, which is a reasonable starting point for CPU-bound work. CampusHub is not CPU-bound: it waits on PostgreSQL and Redis, so two threads per worker raise throughput without more memory. <code>worker_class = "gthread"</code> is what enables those threads; the default synchronous worker ignores the setting. <code>timeout = 30</code> kills a worker whose request has not returned in thirty seconds, which converts a hung query into a 500 instead of a silently stuck worker. <code>max_requests</code> periodically recycles workers, bounding the damage from a memory leak you have not found yet.</p>
+
+<p><code>forwarded_allow_ips = "*"</code> is only acceptable because Gunicorn is reachable solely from the Compose network and the proxy. It tells Gunicorn to trust <code>X-Forwarded-For</code>, which is how Django learns the client's real address and decides whether a request is secure. Bind Gunicorn to a public interface with this setting and an attacker can forge both.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">Gunicorn or Uvicorn?</p>
+  <p>Gunicorn is a WSGI server: one request per worker thread, no <code>async</code>. CampusHub has no async views outside the one from Chapter 13, so Gunicorn is the simpler correct choice. If your application is ASGI-first — Django Channels, WebSockets, long-lived streaming — run Uvicorn instead, with <code>uvicorn campus_hub.asgi:application --workers 4</code>. What you should not do is put an async worker under Gunicorn hoping for a free speed-up: the worker pool, the timeout semantics and the graceful shutdown all behave differently enough to surprise you.</p>
+</div>
+
+<h2>The Compose stack</h2>
+
+<p>Compose describes several containers as one application. Each service gets the same image, the same network and the same configuration source; only the command differs. The <code>web</code> service runs Gunicorn, the <code>worker</code> service runs Celery, and <code>db</code> and <code>redis</code> run stock images with a health check.</p>
+
+<div class="code" data-file="compose.yaml" data-lang="yaml">
+<pre><code class="language-yaml">name: campus-hub
+
+x-app: &amp;app
+  build:
+    context: .
+    target: runtime
+  image: ghcr.io/${GHCR_OWNER:-your-user}/campus-hub:${IMAGE_TAG:-local}
+  environment:
+    DJANGO_SETTINGS_MODULE: config.settings.production
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env.docker}
+    DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+    DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-http://localhost:8000}
+    DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-true}
+    DATABASE_URL: postgres://campus:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/campus
+    REDIS_URL: redis://redis:6379/1
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/2
+    DJANGO_LOG_LEVEL: ${DJANGO_LOG_LEVEL:-INFO}
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  volumes:
+    - media:/app/media
+
+services:
+  web:
+    &lt;&lt;: *app
+    command: gunicorn campus_hub.wsgi:application --config gunicorn.conf.py
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    &lt;&lt;: *app
+    command: celery -A config worker --loglevel=INFO --concurrency=2
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: campus
+      POSTGRES_USER: campus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U campus -d campus"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
+  redisdata:
+  media:
+</code></pre>
+</div>
+
+<p>Read the file from the network outwards. <code>DATABASE_URL</code> points at the hostname <code>db</code>, which resolves only inside the Compose network — that is the whole point, and it is also the source of the most common first error. <code>REDIS_URL</code> uses database 1, <code>CELERY_BROKER_URL</code> database 0 and <code>CELERY_RESULT_BACKEND</code> database 2, matching Chapter 15. Separate logical databases mean a cache flush cannot delete queued jobs or task results. The <code>media</code> volume is mounted into both <code>web</code> and <code>worker</code>, since the worker writes the same files the web process reads. <code>depends_on</code> with <code>service_healthy</code> means "do not start me until that container passes its health check", which is strictly better than a <code>sleep 5</code> and is not the same as "the database is ready for queries" — the <code>pg_isready</code> check is what actually establishes that.</p>
+
+<p>The <code>web</code> health check runs Python rather than <code>curl</code>, because the slim image has no <code>curl</code> and installing one just for a probe is 10 MB of attack surface. <code>start_period: 20s</code> gives Gunicorn time to import Django before failures count, so a slow cold start does not trigger a restart loop.</p>
+
+<div class="code" data-file=".env.docker.example" data-lang="text">
+<pre><code class="language-text"># Copy to .env.docker, fill in, and never commit it.
+# Generate secrets with:
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+POSTGRES_PASSWORD=change-me
+DJANGO_SECRET_KEY=change-me
+DJANGO_ALLOWED_HOSTS=campus.example.edu,localhost,127.0.0.1
+DJANGO_CSRF_TRUSTED_ORIGINS=https://campus.example.edu
+GHCR_OWNER=your-github-username
+DJANGO_LOG_LEVEL=INFO
+
+# Keep true in production: a TLS proxy must exist and send X-Forwarded-Proto.
+# Set to false only for the local stack on http://127.0.0.1:8000 (see Step 2).
+DJANGO_SECURE_SSL_REDIRECT=true
+</code></pre>
+</div>
+
+<p>Compose interpolates <code>${...}</code> from the shell and from the file named by <code>--env-file</code>. Passing <code>--env-file .env.docker</code> explicitly keeps the local development <code>.env</code> — which points at SQLite and sets <code>DJANGO_DEBUG=True</code> — out of the picture entirely. Two files, two purposes, no accidental production deploy with <code>DEBUG</code> on.</p>
+
+<h2>Migrations are a release step, not a boot step</h2>
+
+<p>The tempting entrypoint does everything: migrate, collect static files, start the server. It works perfectly with one replica on a laptop and fails in production in a way that is hard to attribute.</p>
+
+<div class="code" data-file="docker-entrypoint.sh (the anti-pattern)" data-lang="bash">
+<pre><code class="language-bash">#!/bin/sh
+set -e
+
+python manage.py migrate --noinput
+python manage.py collectstatic --noinput
+exec gunicorn campus_hub.wsgi:application --bind 0.0.0.0:8000
+</code></pre>
+</div>
+
+<p>Three things are wrong. First, <strong>concurrency</strong>: with three replicas starting together, three <code>migrate</code> processes race on the same schema; PostgreSQL will serialise some of them and fail others, and the losers crash-loop. Second, <strong>ordering</strong>: the new code becomes visible to traffic as soon as the container passes its health check, which may be before a different replica has finished migrating — so two versions of the code run against one schema and you get errors that vanish on the next request. Third, <strong>reversibility</strong>: if a migration is wrong, the old image has already been replaced, and the failure is now tangled with a code rollback.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Build, release, run</p>
+  <p>Heroku's twelve-factor model separates three stages: <em>build</em> turns code into an immutable artifact, <em>release</em> combines that artifact with configuration and applies schema changes, and <em>run</em> starts processes against the released state. Docker gives you the build stage for free. The release stage is the one people skip, and skipping it is why "it deployed fine but the site is down" is such a common sentence. A release is a single, ordered, logged command: migrate, then verify, then swap. It should be idempotent, run once per deploy, and be able to fail without having served a single request. That is also why the migration command is not in the image: it needs the new code, but it must run before that code serves traffic, which is exactly what a release job expresses and an entrypoint cannot.</p>
+</div>
+
+<p>The correct entrypoint is no entrypoint at all. The base image already runs the <code>CMD</code> as PID 1, and Compose overrides the command per service. If you need one for future shell work, it must do nothing but hand over:</p>
+
+<div class="code" data-file="docker-entrypoint.sh" data-lang="bash">
+<pre><code class="language-bash">#!/bin/sh
+set -e
+exec "$@"
+</code></pre>
+</div>
+
+<p>Then the release is an explicit command, run from a checkout of the same commit, against the same image:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">docker compose --env-file .env.docker run --rm web \
+  python manage.py migrate --noinput
+
+docker compose --env-file .env.docker run --rm web \
+  python manage.py check --deploy
+</code></pre>
+</div>
+
+<p><code>run --rm</code> starts a one-off container from the <code>web</code> image, waits for the database health check, applies the migrations, and deletes the container. The web service keeps serving the old code throughout. If the migration fails, the release stops and nothing was rolled forward.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">Two errors that are almost never about Django</p>
+  <p><strong><code>django.db.utils.OperationalError: could not translate host name "db" to address: Name or service not known</code></strong> — you are running the image outside the Compose network. <code>docker run campus-hub</code> has no <code>db</code> host; only a service on the same Compose network resolves it. Use <code>docker compose run --rm web ...</code>, not <code>docker run</code>.</p>
+  <p><strong><code>FATAL: password authentication failed for user "campus"</code></strong> — you changed <code>POSTGRES_PASSWORD</code> after the volume was created. PostgreSQL sets the role's password only when it initialises an empty data directory; the named volume still holds the old one. Either restore the old value, or <code>ALTER USER campus WITH PASSWORD '...'</code> inside <code>psql</code>, or — accepting data loss in development — <code>docker compose down -v</code> and start again. On a production database, that last option is an outage and a restore.</p>
+</div>
+
+<h2>HTTPS and the proxy</h2>
+
+  <p>Gunicorn speaks plain HTTP. TLS terminates at a proxy — Caddy, nginx, or the platform's load balancer — which forwards to <code>127.0.0.1:8000</code>. Chapter 11 already set <code>SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")</code>, so Django treats a request as secure when the proxy says it was.</p>
+
+  <p><code>SECURE_SSL_REDIRECT = True</code> is the right production default and the wrong value for a container on your laptop, where there is no TLS terminator: every request would 301 to an <code>https://</code> URL that nothing is listening on. Make the flag configuration rather than a constant, keeping the secure default:</p>
+
+  <div class="code" data-file="config/settings/production.py (one line changes)" data-lang="python">
+<pre><code class="language-python">SECURE_SSL_REDIRECT = env.bool("DJANGO_SECURE_SSL_REDIRECT", default=True)
+</code></pre>
+  </div>
+
+  <p>Leave it <code>true</code> in production and set it to <code>false</code> only in the local <code>.env.docker</code>. The same caveat applies to <code>SESSION_COOKIE_SECURE</code> and <code>CSRF_COOKIE_SECURE</code>, which Chapter 11 also enabled: over plain HTTP the browser will not send those cookies, so sign-in works through the proxy and not on <code>http://127.0.0.1:8000</code>. That is correct behaviour, not a bug to work around by disabling the flags in production.</p>
+
+<div class="code" data-file="/etc/nginx/sites-enabled/campus-hub" data-lang="nginx">
+<pre><code class="language-nginx">server {
+    listen 443 ssl http2;
+    server_name campus.example.edu;
+
+    ssl_certificate     /etc/letsencrypt/live/campus.example.edu/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/campus.example.edu/privkey.pem;
+
+    client_max_body_size 10m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+</code></pre>
+</div>
+
+<p><code>client_max_body_size</code> is not incidental: Django's default <code>FILE_UPLOAD_MAX_MEMORY_SIZE</code> is 2.5 MB and the syllabus upload from Chapter 11 rejects anything above 5 MB in its validator. If the proxy allows less than the application, users get a 413 from nginx with no useful message from your form.</p>
+
+<h2>Build once, deploy that exact artifact</h2>
+
+<p>The pipeline has three jobs: test, build and publish, then deploy. The image is tagged with the commit SHA, never only with <code>latest</code>. A SHA tag is what makes rollback a one-line operation and makes "what is running in production?" a question with an answer.</p>
+
+<div class="code" data-file=".github/workflows/deploy.yml" data-lang="yaml">
+<pre><code class="language-yaml">name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: campus
+          POSTGRES_USER: campus
+          POSTGRES_PASSWORD: campus
+        ports: ["5432:5432"]
+        options: &gt;-
+          --health-cmd "pg_isready -U campus -d campus"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings.local
+      DATABASE_URL: postgres://campus:campus@localhost:5432/campus
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python manage.py makemigrations --check --dry-run
+      - run: pytest --cov --cov-fail-under=85
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/campus-hub:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/campus-hub:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Release the new image
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            set -e
+            cd /srv/campus-hub
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            export IMAGE_TAG="${{ github.sha }}"
+            docker compose --env-file .env.docker pull web worker
+            docker compose --env-file .env.docker run --rm web python manage.py migrate --noinput
+            docker compose --env-file .env.docker up -d --remove-orphans
+            docker image prune -f
+
+      - name: Smoke test
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS https://campus.example.edu/health/; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "health check never passed" &gt;&amp;2
+          exit 1
+</code></pre>
+</div>
+
+<p>The smoke test runs from the runner, not from the server, because a service can be healthy on loopback and unreachable through the proxy. Ten attempts at three-second intervals is ninety seconds, which is long enough for a slow migration and short enough that a broken deploy fails while you are still watching. <code>--remove-orphans</code> deletes containers whose service no longer exists in the Compose file, which is how you avoid a forgotten worker from last month still consuming memory.</p>
+
+<p>Rollback is the same command with the previous SHA:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">docker image ls ghcr.io/your-user/campus-hub --format '{{.Tag}}  {{.CreatedSince}}'
+
+IMAGE_TAG=4f2c1ab docker compose --env-file .env.docker up -d
+</code></pre>
+</div>
+
+<p>Two rules make that safe. Migrations must be backwards-compatible for one release — add the column, deploy the code that writes it, drop the old column in a later release. And the image must not be rebuilt during rollback; the tag identifies bytes that were already tested. Chapter 18 covers the expand/contract pattern in detail.</p>
+
+<div class="callout callout--tip">
+  <p class="callout__title">If you would rather not run a server</p>
+  <p>Every idea in this chapter transfers to a platform-as-a-service. On Railway, Render or Fly.io you push the same Dockerfile or a Git remote, the platform builds it, runs your migration command once as a release step, and routes traffic only after the health check passes. You lose control of the network and the host, and you gain patching, TLS, and restarts. For a capstone, a PaaS is a legitimate and often better choice than a VPS; the release-step discipline is what you must keep either way. What does <em>not</em> transfer is putting migrations in the start command to make it work.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Add a one-shot <code>seed</code> service to <code>compose.yaml</code> that runs <code>python manage.py seed_catalog</code> and <code>python manage.py enroll_demo_students</code>, is never started by <code>docker compose up</code>, and reuses the same image and environment as <code>web</code>. Then run it against a fresh database.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Compose profiles are the mechanism: a service with a profile is excluded from <code>up</code> unless that profile is requested. It must not publish a port, and it should inherit the application anchor so it connects to the same database with the same settings.</p>
+    <div class="code" data-file="compose.yaml (add under services)" data-lang="yaml">
+<pre><code class="language-yaml">  seed:
+    &lt;&lt;: *app
+    profiles: ["tools"]
+    restart: "no"
+    command: &gt;-
+      sh -c "python manage.py seed_catalog &amp;&amp;
+             python manage.py enroll_demo_students"
+</code></pre>
+    </div>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">docker compose --env-file .env.docker --profile tools run --rm seed
+# Seeded 4 departments, 1 term, 6 courses.
+# Enrolled 18 demo students.
+</code></pre>
+    </div>
+    <p><code>restart: "no"</code> matters: the anchor sets <code>unless-stopped</code>, and a one-shot job that restarts is a loop that reseeds until someone notices. Note also that <code>run --rm seed</code> does not need <code>--profile tools</code> in recent Compose versions, but including it is harmless and makes the intent explicit.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="17">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> What is the main reason for the two-stage Dockerfile?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It makes the container start faster</button>
+      <button type="button" class="quiz__opt" data-opt="b">Compilers and build headers are left out of the deployed image</button>
+      <button type="button" class="quiz__opt" data-opt="c">It allows Django to run as root</button>
+      <button type="button" class="quiz__opt" data-opt="d">It is required by Gunicorn</button>
+    </div>
+    <p class="quiz__explain">The runtime stage copies only the built virtual environment and the source, so <code>gcc</code>, <code>make</code> and <code>libpq-dev</code> never reach production. Start-up speed is barely affected; image size and vulnerability surface are what improve.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Where should <code>python manage.py migrate</code> run?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">In the Dockerfile, so the schema is baked into the image</button>
+      <button type="button" class="quiz__opt" data-opt="b">In the container entrypoint, before Gunicorn starts</button>
+      <button type="button" class="quiz__opt" data-opt="c">Once per deploy, as a release step, before new code serves traffic</button>
+      <button type="button" class="quiz__opt" data-opt="d">On the first request, from middleware</button>
+    </div>
+    <p class="quiz__explain">A release step runs exactly once, in order, before the new version receives requests. In an entrypoint every replica races, and a failure can leave new code partially live. Baking schema into the image is impossible — the database is not in the image.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> What does WhiteNoise serve in this stack?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The static assets collected into <code>STATIC_ROOT</code> at build time</button>
+      <button type="button" class="quiz__opt" data-opt="b">User-uploaded media from the <code>media</code> volume</button>
+      <button type="button" class="quiz__opt" data-opt="c">PostgreSQL query results</button>
+      <button type="button" class="quiz__opt" data-opt="d">TLS certificates for the proxy</button>
+    </div>
+    <p class="quiz__explain">WhiteNoise is middleware for immutable, versioned assets that ship with the code. Media is user-controlled and changes at runtime, so it is mounted on a volume (or object storage) and served by the proxy or a storage service — never by WhiteNoise.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> <code>depends_on: condition: service_healthy</code> guarantees what?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">That Django has finished migrating</button>
+      <button type="button" class="quiz__opt" data-opt="b">That the web container is accepting traffic</button>
+      <button type="button" class="quiz__opt" data-opt="c">That the database will never fail afterwards</button>
+      <button type="button" class="quiz__opt" data-opt="d">That the dependency passed its health check before this container started</button>
+    </div>
+    <p class="quiz__explain">It is a start-ordering constraint, nothing more. It says nothing about your application's readiness, nothing about migrations, and nothing about the dependency staying healthy later. That is why the web service also has its own health check.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">5</span> Why tag the image with the commit SHA as well as <code>latest</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Docker requires a SHA tag to push to GHCR</button>
+      <button type="button" class="quiz__opt" data-opt="b">It makes each deploy traceable to a commit and makes rollback exact</button>
+      <button type="button" class="quiz__opt" data-opt="c">It reduces the image size</button>
+      <button type="button" class="quiz__opt" data-opt="d">It lets Gunicorn find the right settings module</button>
+    </div>
+    <p class="quiz__explain"><code>latest</code> is a moving pointer: after two deploys nobody can say which bytes are running. A SHA tag identifies an immutable artifact, so <code>IMAGE_TAG=&lt;old-sha&gt; compose up -d</code> restores exactly what ran before, without rebuilding anything.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Run <code>docker compose --env-file .env.docker config</code> and read the resolved YAML. Find the value of <code>DATABASE_URL</code> and the image reference for the worker. Then set <code>WEB_CONCURRENCY=2</code> and confirm the environment reaches the container with <code>docker compose exec web env | grep WEB_</code>. Explain why the setting works without any change to <code>gunicorn.conf.py</code>.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Add a <code>beat</code> service for the nightly enrolment report from <a href="#/c/15-background-jobs-with-celery">Chapter 15</a>, using <code>celery -A config beat --loglevel=INFO</code>, with its own named volume for the schedule file (<code>--schedule=/var/lib/celery/beat-schedule</code>). Then prove the release path: make a trivial field addition, generate a migration, run the release step, and show that <code>web</code> kept serving the old code until <code>up -d</code>. Write down what you observed in <code>NOTES.md</code>.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Cut the image size. Measure the baseline with <code>docker image ls</code>, then try <code>pip install --no-compile</code>, a <code>uv</code>-based install, and moving <code>collectstatic</code> into a separate build stage that copies only <code>staticfiles</code> forward. Record each result in a table in <code>docs/adr/0002-image-build.md</code> with the trade-off you accepted. A hiring manager reads that document as evidence you can measure rather than guess.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.7</h2>
+  <p class="build__tag">campus_hub → Dockerfile, .dockerignore, compose.yaml, gunicorn.conf.py, .env.docker.example, .github/workflows/deploy.yml</p>
+
+  <p>This release adds no student-facing feature. It makes the application deployable: one command from a clean clone to a running stack, one command to release a commit, one command to go back. Those three commands are the deliverable, and they are what the capstones reuse.</p>
+
+  <p><strong>Files to create, exactly as shown above:</strong></p>
+  <ul>
+    <li><code>Dockerfile</code> — two stages, non-root <code>django</code> user, <code>collectstatic</code> at build</li>
+    <li><code>.dockerignore</code> — keeps the context under a few megabytes</li>
+    <li><code>gunicorn.conf.py</code> — workers, threads, timeouts, log streams</li>
+    <li><code>compose.yaml</code> — <code>web</code>, <code>worker</code>, <code>db</code>, <code>redis</code>, three named volumes</li>
+    <li><code>.env.docker.example</code> — the template; <code>.env.docker</code> stays untracked</li>
+    <li><code>.github/workflows/deploy.yml</code> — test, build and publish, release, smoke test</li>
+  </ul>
+
+  <p><strong>Step 1 — dependencies.</strong> The image needs the PostgreSQL driver and the Celery/Redis client from earlier chapters. If they are not already pinned, add them now.</p>
+
+  <div class="code" data-file="requirements.txt" data-lang="text">
+<pre><code class="language-text">Django~=5.2
+django-environ==0.12.0
+whitenoise==6.9.0
+gunicorn==23.0.0
+psycopg[binary]==3.2.3
+redis&gt;=5.2
+celery[redis]==5.4.0
+</code></pre>
+  </div>
+
+  <p><strong>Step 2 — secrets and hostnames.</strong> Generate two values, paste them into <code>.env.docker</code>, and confirm the file is ignored. For this local run, set <code>DJANGO_SECURE_SSL_REDIRECT=false</code>; leave it <code>true</code> on the server, where the proxy terminates TLS.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">cp .env.docker.example .env.docker
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # DJANGO_SECRET_KEY
+python -c "import secrets; print(secrets.token_urlsafe(24))"   # POSTGRES_PASSWORD
+
+# local only: no TLS terminator on a laptop
+sed -i 's/^DJANGO_SECURE_SSL_REDIRECT=.*/DJANGO_SECURE_SSL_REDIRECT=false/' .env.docker
+
+printf '\n.env.docker\n' &gt;&gt; .gitignore
+git check-ignore -v .env.docker          # .gitignore:...:.env.docker
+</code></pre>
+  </div>
+
+  <p>On macOS, <code>sed -i</code> needs an argument: use <code>sed -i '' 's/...' .env.docker</code>, or edit the file in your editor. The result is what matters, not the incantation.</p>
+
+  <p><strong>Step 3 — build and release from a clean clone.</strong> This is the acceptance test for the chapter. The first build takes a few minutes; subsequent ones reuse the dependency layer.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">docker compose --env-file .env.docker build
+
+docker compose --env-file .env.docker run --rm web python manage.py migrate --noinput
+# Operations to perform:
+#   Apply all migrations: accounts, admin, auth, catalog, contenttypes, sessions
+# Running migrations:
+#   Applying catalog.0006_enrollment... OK
+
+docker compose --env-file .env.docker --profile tools run --rm seed
+# Seeded 4 departments, 1 term, 6 courses.
+# Enrolled 18 demo students.
+
+docker compose --env-file .env.docker up -d
+# ✔ Container campus-hub-db-1      Healthy
+# ✔ Container campus-hub-redis-1   Healthy
+# ✔ Container campus-hub-web-1     Started
+# ✔ Container campus-hub-worker-1  Started
+</code></pre>
+  </div>
+
+  <p><strong>Step 4 — verify the running stack, not the build output.</strong> Six checks, each targeting a different class of mistake.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># 1. The app answers, through the container's own health check path.
+curl -fsS http://127.0.0.1:8000/health/
+# {"status": "ok", "service": "campus-hub"}
+
+# 2. Static files are served by WhiteNoise with a hashed manifest name.
+curl -fsS http://127.0.0.1:8000/ | grep -o 'static/css/app\.[a-f0-9]*\.css' | head -1
+
+# 3. It runs as the non-root user.
+docker compose exec web id
+# uid=1001(django) gid=1001(django) groups=1001(django)
+
+# 4. No secret leaked into the image metadata.
+docker history ghcr.io/your-user/campus-hub:local --no-trunc | grep -c "build-only"
+# 1   (the fake build value only; verify no real key appears)
+
+# 5. The worker sees the same broker.
+docker compose exec worker celery -A config inspect ping
+# pong
+
+# 6. A restart survives without losing uploaded files.
+docker compose restart web
+curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/
+# 200
+</code></pre>
+  </div>
+
+  <p><strong>Step 5 — commit.</strong> The image digest and the migration belong in the same commit as the code that requires them.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git add -A
+git commit -m "ch17: container image, compose stack and release pipeline"
+</code></pre>
+  </div>
+
+  <p><strong>Definition of done for this version:</strong></p>
+  <ul>
+    <li>A clean clone plus <code>.env.docker</code> reaches a serving application with the four commands above.</li>
+    <li>The image contains no compiler, runs as uid 1001, and its build does not require a real secret.</li>
+    <li><code>web</code> runs Gunicorn, not <code>runserver</code>; <code>worker</code> runs Celery against Redis database 0.</li>
+    <li>Migrations run only through the release command, never from an entrypoint.</li>
+    <li>CI publishes a SHA-tagged image and the deploy job smoke-tests <code>/health/</code> through the public URL.</li>
+    <li>The stack survives <code>docker compose restart web</code> with data intact.</li>
+  </ul>
+
+  <p>Write one paragraph in <code>NOTES.md</code> answering: <em>if the deploy job failed after the migration but before <code>up -d</code>, what state is production in, and what would you do next?</em> That question is the beginning of Chapter 18.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.docker.com/build/building/multi-stage/">Docker docs — Multi-stage builds</a> — the canonical explanation of the pattern in the Dockerfile above.</li>
+    <li><a href="https://docs.docker.com/compose/how-tos/startup-order/">Docker docs — Startup order and health checks</a> — why <code>depends_on</code> is not readiness, and what to use instead.</li>
+    <li><a href="https://docs.gunicorn.org/en/stable/settings.html">Gunicorn — Settings</a> — every knob in <code>gunicorn.conf.py</code>, including <code>max_requests</code> and <code>graceful_timeout</code>.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/">Django docs — Deployment checklist</a> — the list <code>check --deploy</code> automates, with the reasoning behind each item.</li>
+    <li><a href="https://12factor.net/">The Twelve-Factor App</a> — short enough to read in one sitting; the build/release/run section is the one this chapter turns on.</li>
+    <li><a href="https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry">GitHub docs — Container registry</a> — permissions and token scopes for pushing to GHCR.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="17-deployment-with-docker">Mark chapter complete</button>
+</footer>

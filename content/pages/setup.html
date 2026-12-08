@@ -1,0 +1,316 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 0 · Orientation <span class="dot"></span> <span>Lab 0</span></p>
+  <h1>Set up your machine</h1>
+  <p class="lede">Forty minutes now saves days later. By the end of this lab you will have a verified Python toolchain, a project directory under version control, an editor that formats and lints on save, and a script that proves all of it works before Chapter 1 asks you to run anything.</p>
+  <ul class="meta-row">
+    <li>Lab 0</li>
+    <li>Setup</li>
+    <li>40 minutes</li>
+    <li>No Django yet</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What you will have</h2>
+  <ul>
+    <li>A Python 3.12+ interpreter you can invoke reliably, with a separate virtual environment per project.</li>
+    <li>A terminal you understand, on whichever operating system you use.</li>
+    <li>Git configured with your name and email, and a GitHub account ready for the capstones.</li>
+    <li>An editor with Python support, a formatter and a linter.</li>
+    <li><code>check_setup.py</code>, a script that verifies the whole toolchain and prints exactly what is missing.</li>
+    <li>An empty <code>campus-hub</code> repository with a first commit.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>About 2 GB of free disk space (Python, a virtual environment and the editor).</li>
+    <li>Administrator access to install software. On a locked-down machine, ask your IT department for Python 3.12+ and Git.</li>
+    <li>A network connection for the initial downloads. After setup, the course works offline except for documentation links.</li>
+  </ul>
+</section>
+
+<h2>1. Install Python 3.12 or newer</h2>
+
+<p>You want the interpreter from <a href="https://www.python.org/downloads/">python.org</a>, not the one the operating system happens to ship. Django 5.2 supports Python 3.10 through 3.14; this course assumes 3.12 or newer because of typing and <code>tomllib</code> conveniences used later.</p>
+
+<table>
+  <thead>
+    <tr><th>System</th><th>How</th><th>Check</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Windows</td>
+      <td>Run the python.org installer and tick <strong>“Add python.exe to PATH”</strong> on the first screen. Then use the <code>py</code> launcher.</td>
+      <td><code>py --version</code></td>
+    </tr>
+    <tr>
+      <td>macOS</td>
+      <td>Install the universal2 package from python.org, or <code>brew install python@3.12</code>.</td>
+      <td><code>python3 --version</code></td>
+    </tr>
+    <tr>
+      <td>Debian / Ubuntu</td>
+      <td><code>sudo apt install python3 python3-venv python3-pip</code></td>
+      <td><code>python3 --version</code></td>
+    </tr>
+    <tr>
+      <td>Fedora</td>
+      <td><code>sudo dnf install python3 python3-pip</code></td>
+      <td><code>python3 --version</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>On Windows the command is <code>py</code>, not <code>python</code> — many systems have a Microsoft Store stub called <code>python</code> that opens the store instead of running anything. If <code>python --version</code> opens a shop window, you have met it. Use <code>py</code>.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># Windows (Git Bash or PowerShell)
+py --version
+py -c "import sys; print(sys.executable)"
+
+# macOS / Linux
+python3 --version
+python3 -c "import sys; print(sys.executable)"
+</code></pre>
+</div>
+
+<p>The second command matters more than the first. It prints the absolute path of the interpreter that will actually run your code. Every "but I installed it" problem is a disagreement between that path and the one you think you are using. On Windows, expect something under <code>AppData\Local\Programs\Python\Python312</code>; if you see a <code>WindowsApps</code> path, you are talking to the stub.</p>
+
+<h2>2. Install Git and configure it</h2>
+
+<p>Git is how the course measures progress: each chapter ends with a commit. Install it from <a href="https://git-scm.com/downloads">git-scm.com</a>, then configure the identity that will appear in your history. Use the email attached to your GitHub account if you want commits attributed to your profile.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git --version
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+git config --global init.defaultBranch main
+git config --global pull.rebase false
+</code></pre>
+</div>
+
+<p>The last two lines are opinionated and save you from two common annoyances: a default branch called <code>master</code> while every tutorial says <code>main</code>, and a merge-versus-rebase prompt on your first pull.</p>
+
+<h2>3. Pick a terminal and learn four commands</h2>
+
+<p>This course uses POSIX shell syntax: <code>source</code>, forward slashes, <code>cp</code>, <code>rm</code>. On macOS and Linux that is your default shell. On Windows, install <strong>Git Bash</strong> (it ships with Git for Windows) and use it for every command in the course. PowerShell can run Django fine, but the activation command differs and half the copy-paste examples will not work unchanged.</p>
+
+<figure class="figure">
+<pre class="diagram">  every chapter assumes:                  Windows equivalents
+  ─────────────────────                  ────────────────────
+  ls                 list files          dir            (cmd)
+  cd campus-hub      change directory     cd campus-hub
+  source .venv/bin/activate              .venv\Scripts\activate
+  python             run interpreter     py</pre>
+  <figcaption><b>Figure 1.</b> Four commands cover ninety percent of the course. In Git Bash, <code>source</code> and forward slashes work as written.</figcaption>
+</figure>
+
+<h2>4. Create the project directory and a virtual environment</h2>
+
+<p>A <strong>virtual environment</strong> is a directory containing its own Python interpreter link and its own <code>site-packages</code>. Activate it and <code>python</code>, <code>pip</code> and every installed package refer to that environment only. Without one, installing Django for this course upgrades the Django used by some other project, and in two months neither works.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">mkdir -p ~/code/campus-hub
+cd ~/code/campus-hub
+
+# Windows with the py launcher:
+py -m venv .venv
+# macOS / Linux:
+python3 -m venv .venv
+
+# activate it (the prompt should now start with "(.venv)")
+source .venv/bin/activate          # Windows Git Bash: source .venv/Scripts/activate
+python -m pip install --upgrade pip
+python -c "import sys; print(sys.prefix)"   # should end in .venv
+</code></pre>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">The activation is per terminal, not per machine</p>
+  <p>A new terminal window starts deactivated. If <code>python -c "import django"</code> suddenly fails after working ten minutes ago, you almost certainly opened a new tab. Re-activate. This one mistake accounts for a large share of "it broke by itself" reports.</p>
+</div>
+
+<h2>5. Choose an editor and make it do work for you</h2>
+
+<p><strong>VS Code</strong> is the default recommendation because it is free, cross-platform and has the best Python integration for a beginner. Install it, then install three extensions:</p>
+
+<ul>
+  <li><strong>Python</strong> (Microsoft) — IntelliSense, debugging, test discovery, and the interpreter picker.</li>
+  <li><strong>Ruff</strong> (Astral) — formatting and linting in one tool; the course uses it from Chapter 10.</li>
+  <li><strong>GitLens</strong> (optional) — makes the commit history you are building visible.</li>
+</ul>
+
+<p>Then open the Command Palette (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>, <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> on macOS) and run <em>Python: Select Interpreter</em>, choosing the one inside <code>.venv</code>. This is the single highest-value click in the whole setup: it makes the editor's imports, completions and test runner agree with your terminal.</p>
+
+<p>Add these settings so formatting happens on save, which removes an entire category of diffs from your future:</p>
+
+<div class="code" data-file=".vscode/settings.json" data-lang="json">
+<pre><code class="language-json">{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "editor.formatOnSave": true,
+  "editor.rulers": [88],
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.codeActionsOnSave": { "source.organizeImports": "explicit" }
+  },
+  "files.exclude": { "**/__pycache__": true, "**/.pytest_cache": true }
+}
+</code></pre>
+</div>
+
+<p>On Windows the interpreter path is <code>${workspaceFolder}/.venv/Scripts/python.exe</code>. PyCharm users: <em>Settings → Project → Python Interpreter → Add → Existing</em>, select <code>.venv/Scripts/python.exe</code> or <code>.venv/bin/python</code>, and enable <em>Optimize imports</em> and <em>Reformat code</em> in the save actions.</p>
+
+<h2>6. Verify everything with one script</h2>
+
+<p>Create <code>check_setup.py</code> in the project directory and run it. It checks the interpreter version, the virtual environment, Git, the editor-independent pieces, and prints a table you can paste into a help request. This is also a small lesson in writing diagnostics instead of guessing.</p>
+
+<div class="code" data-file="check_setup.py" data-lang="python">
+<pre><code class="language-python">"""Verify the CS 493 toolchain. Run: python check_setup.py"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def version_of(command: list[str]) -> str:
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        return (out.stdout or out.stderr).strip().splitlines()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return "not found"
+
+
+def main() -> int:
+    problems: list[str] = []
+
+    major, minor = sys.version_info[:2]
+    python_ok = (major, minor) >= (3, 12)
+    print(f"python          {sys.version.split()[0]:<12} {'OK' if python_ok else 'NEEDS 3.12+'}")
+    print(f"interpreter     {sys.executable}")
+    if not python_ok:
+        problems.append("Install Python 3.12 or newer from python.org.")
+
+    in_venv = sys.prefix != sys.base_prefix
+    print(f"virtualenv      {'active' if in_venv else 'NOT ACTIVE':<12} {sys.prefix}")
+    if not in_venv:
+        problems.append("Activate the project virtual environment before installing anything.")
+
+    print(f"pip             {version_of([sys.executable, '-m', 'pip', '--version'])}")
+    print(f"git             {version_of(['git', '--version'])}")
+    print(f"docker          {version_of(['docker', '--version'])}   (optional until Chapter 17)")
+
+    if importlib.util.find_spec("django") is None:
+        print("django          not installed (expected before Chapter 1)")
+    else:
+        import django
+
+        print(f"django          {django.get_version():<12} OK")
+
+    here = Path.cwd()
+    print(f"working dir     {here}")
+    print(f"writable        {'yes' if here.exists() and here.is_dir() else 'no'}")
+    if shutil.which("python") is None and shutil.which("py") is None:
+        problems.append("No python/py on PATH.")
+
+    print()
+    if problems:
+        print("Not ready yet:")
+        for p in problems:
+            print(f"  - {p}")
+        return 1
+
+    print("Toolchain OK. You are ready for Chapter 1.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+</code></pre>
+</div>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python check_setup.py
+# python          3.12.7       OK
+# interpreter     /Users/you/code/campus-hub/.venv/bin/python
+# virtualenv      active       /Users/you/code/campus-hub/.venv
+# pip             pip 24.2 from ...
+# git             git version 2.46.0
+# docker          Docker version 27.1.1, build ...
+# django          not installed (expected before Chapter 1)
+# working dir     /Users/you/code/campus-hub
+# writable        yes
+#
+# Toolchain OK. You are ready for Chapter 1.
+</code></pre>
+</div>
+
+<p>Exit code 0 means ready; exit code 1 means at least one line under "Not ready yet". Fix those before continuing. Keeping this script in the repository is deliberate — when you come back in three weeks and nothing works, you run one command instead of guessing.</p>
+
+<h2>7. Create the repository and make the first commit</h2>
+
+<p>Every chapter ends with a commit, so the history becomes a record of what you learned and when. Create an empty repository on GitHub named <code>campus-hub</code> (no README, no licence — you are supplying the files), then connect it.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">printf '.venv/\n__pycache__/\n*.pyc\ndb.sqlite3\n.env\n.DS_Store\n' > .gitignore
+git init
+git add .gitignore check_setup.py
+git commit -m "chore: project scaffold and toolchain check"
+git branch -M main
+git remote add origin git@github.com:YOUR-USERNAME/campus-hub.git
+git push -u origin main
+</code></pre>
+</div>
+
+<p>If SSH is not configured, use the HTTPS remote GitHub shows you and a personal access token when prompted. The exact mechanism does not matter; a working <code>git push</code> does, because the capstones are graded from the repository, not from your laptop.</p>
+
+<h2>8. Install Docker now, even though you need it later</h2>
+
+<p>Chapter 17 containerises CampusHub, and Docker Desktop is a large download that is better done while nothing is broken. Install <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a> and verify with <code>docker run --rm hello-world</code>. On Linux, install Docker Engine and add yourself to the <code>docker</code> group. If your machine cannot run Docker — some school laptops cannot — you can still complete Chapters 1–16 and run Chapter 17's exercises in a cloud environment; note it in your README rather than faking it.</p>
+
+<h2>Troubleshooting the eight failures you are most likely to meet</h2>
+
+<table>
+  <thead>
+    <tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>python: command not found</code></td><td>Windows has only the <code>py</code> launcher</td><td>Use <code>py</code>; on macOS/Linux use <code>python3</code>.</td></tr>
+    <tr><td><code>Python was not found; run without arguments to install…</code></td><td>The Microsoft Store stub on PATH</td><td>Install from python.org with "Add to PATH", then reopen the terminal.</td></tr>
+    <tr><td><code>pip: command not found</code></td><td><code>pip</code> is not always on PATH</td><td>Always use <code>python -m pip …</code>.</td></tr>
+    <tr><td><code>error: externally-managed-environment</code></td><td>Debian/Ubuntu protects the system Python (PEP 668)</td><td>Create and activate a virtual environment. Never use <code>--break-system-packages</code>.</td></tr>
+    <tr><td><code>… cannot be loaded because running scripts is disabled</code></td><td>PowerShell execution policy</td><td>Use Git Bash, or run <code>Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code> once.</td></tr>
+    <tr><td><code>ModuleNotFoundError: No module named 'django'</code></td><td>Wrong interpreter, or the venv is not active</td><td><code>python -c "import sys; print(sys.prefix)"</code> and re-activate.</td></tr>
+    <tr><td><code>SSL: CERTIFICATE_VERIFY_FAILED</code></td><td>Corporate proxy or an old certificate store</td><td>On macOS run the python.org "Install Certificates" command; on a corporate network ask IT for the proxy certificate.</td></tr>
+    <tr><td><code>fatal: not a git repository</code></td><td>Command run outside the project directory</td><td><code>pwd</code> / <code>git status</code>; <code>cd</code> into the folder with <code>.git</code>.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout callout--tip">
+  <p class="callout__title">When you ask for help, paste the evidence</p>
+  <p>A useful help request is five lines: the command you ran, the full error and traceback, the output of <code>python -c "import sys; print(sys.executable)"</code>, your operating system, and what you already tried. That is also, almost exactly, the format of a good bug report — a skill the capstone rubric rewards.</p>
+</div>
+
+<h2>Ready for Chapter 1</h2>
+
+<p>Your toolchain now has a verifiable state, your project has a history, and you know how to reproduce a failure. Chapter 1 deliberately installs Django at its midpoint, after you have written an HTTP server by hand, so that the framework has something to be compared against.</p>
+
+<p>Before you move on, confirm all six lines are true:</p>
+
+<ol>
+  <li><code>python check_setup.py</code> exits 0.</li>
+  <li><code>git log --oneline</code> shows one commit.</li>
+  <li><code>git remote -v</code> shows <code>origin</code> pointing at your GitHub repository.</li>
+  <li>Your editor's selected interpreter is the one inside <code>.venv</code>.</li>
+  <li>You can activate the virtual environment in a fresh terminal without looking it up.</li>
+  <li><code>python -m pip --version</code> prints a path inside <code>.venv</code>.</li>
+</ol>
+
+<footer class="lesson-foot">
+  <p>Keep <code>check_setup.py</code> in the repository. You will run it again in Chapter 17.</p>
+</footer>

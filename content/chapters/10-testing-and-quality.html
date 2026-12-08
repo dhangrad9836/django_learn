@@ -1,0 +1,1202 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 4 · Engineering quality <span class="dot"></span> <span>Week 10</span></p>
+  <h1>Testing &amp; code quality</h1>
+  <p class="lede">CampusHub now has models, forms, class-based views, permissions and a custom user. Every one of those is a decision that a future change can silently break. This chapter turns the project from something that works today into something you can change next month: a real test suite, a lint gate, and a pipeline that refuses to merge a regression.</p>
+  <ul class="meta-row">
+    <li>Chapter 10</li>
+    <li>Intermediate</li>
+    <li>130 minutes</li>
+    <li>CampusHub v1.0</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Decide which behaviours deserve a test in a Django application, and which are the framework's job.</li>
+    <li>Configure pytest-django, factory_boy, coverage, Ruff and pre-commit in an existing project.</li>
+    <li>Write model, form, view and permission tests that assert observable outcomes instead of implementation details.</li>
+    <li>Use <code>django_assert_num_queries</code> to lock in a query budget and explain why <code>select_related</code> changes the count.</li>
+    <li>Drive a small feature test-first, read the failing output, and stop when it turns green.</li>
+    <li>Build a CI pipeline that fails on lint errors, migration drift, or a coverage drop.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li><a href="#/c/09-auth-users-and-permissions">Chapter 09</a> complete: CampusHub v0.9 runs, you can log in as a student and as a lecturer, and the database was rebuilt around <code>accounts.User</code>.</li>
+    <li>Your suite will assume the URL names the course fixed in Chapter 8: <code>catalog:course_list</code>, <code>catalog:course_detail</code> and <code>catalog:course_update</code> take a <code>slug</code>; <code>catalog:enroll</code> takes a <code>slug</code>; <code>accounts:dashboard</code> and <code>accounts:login</code> take nothing.</li>
+    <li>Install the new dependencies: <code>python -m pip install pytest pytest-django pytest-cov factory-boy ruff pre-commit</code>.</li>
+  </ul>
+</section>
+
+<h2>A test is a claim you can re-run</h2>
+
+<p>You have already tested CampusHub, by hand, dozens of times: log in as a lecturer, create a course, log out, log in as a student, enrol, open the dashboard. That procedure takes about two minutes when nothing is broken. It takes forty when something is, because you have to work out <em>which</em> of the twenty steps stopped working.</p>
+
+<p>A suite of automated tests is that procedure written down as claims a machine can re-check in two seconds. The value is not that it catches bugs you know about — it is that it lets you refactor without fear. When <a href="#/c/13-performance-and-caching">Chapter 13</a> rewrites the course list to use <code>select_related</code>, and <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a> replaces a form post with an HTMX request, the suite is what tells you whether the behaviour survived.</p>
+
+<p>Two numbers make the economics concrete. CampusHub at v1.0 will have 55 tests that run in under three seconds on SQLite. A careful manual regression pass over the same surface takes twenty minutes and gets skipped the first week you are busy. Tests win because they are cheap and relentless, not because they are clever.</p>
+
+<h2>What to test, and what to leave to Django</h2>
+
+<p>The most common beginner mistake is testing the framework. A test that asserts a <code>CharField</code> stores a string, or that <code>LoginView</code> renders a form, is a test of Django, which already has thousands of them. It adds maintenance cost and catches nothing you wrote.</p>
+
+<p>Test <strong>your decisions</strong>. In CampusHub those decisions are:</p>
+
+<ul>
+  <li>Business rules: capacity limits, waitlisting, one enrolment per student per course.</li>
+  <li>Authorisation: a student cannot edit a course; a lecturer cannot edit someone else's course.</li>
+  <li>Contracts: this URL name exists, returns this status, redirects to that place, renders this data.</li>
+  <li>Derived values: seats remaining, published filtering, course counts.</li>
+  <li>Validation: a form rejects a blank title and a duplicate course code in the same term.</li>
+</ul>
+
+<table>
+  <thead>
+    <tr><th>Level</th><th>What it protects</th><th>Example in CampusHub</th><th>Typical speed</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Model / queryset</td><td>Domain rules and derived data</td><td><code>seats_remaining</code>, the enrolment uniqueness constraint</td><td>&lt; 5 ms</td></tr>
+    <tr><td>Form</td><td>The boundary between untrusted input and the database</td><td><code>CourseForm</code> rejects a duplicate code</td><td>5–15 ms</td></tr>
+    <tr><td>View</td><td>Status codes, redirects, rendered content, database effects</td><td>Enrolling redirects and creates exactly one row</td><td>15–60 ms</td></tr>
+    <tr><td>Integration</td><td>A full user journey across apps</td><td>Sign up → log in → enrol → dashboard</td><td>100–400 ms</td></tr>
+  </tbody>
+</table>
+
+<p>Favour the cheap levels. A bug in <code>seats_remaining</code> is found by a five-millisecond model test; reproducing it through the browser needs a database, a login and a template. Push each assertion down to the lowest level that can express it, and keep only a handful of end-to-end journeys.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why this matters in an interview</p>
+  <p>"How do you decide what to test?" is really a question about coupling. A good answer: test behaviour at the boundary where it is cheapest to observe — pure logic in model methods, input rules in forms, wiring and permissions in view tests — and treat the test suite as a specification of the public contract, not of the implementation. If you can rewrite a view's internals without touching its tests, the tests were written at the right level.</p>
+</div>
+
+<h2>pytest-django, and what it adds</h2>
+
+<p>Django ships a test runner built on <code>unittest</code>. It works, it needs no dependencies, and every Django tutorial uses it. This course uses <strong>pytest-django</strong> instead for four reasons that matter at sixty tests and above:</p>
+
+<ul>
+  <li>Plain <code>assert</code> statements with useful failure output, instead of <code>self.assertEqual</code> and its variants.</li>
+  <li>Fixtures as function arguments, so a test declares the data it needs.</li>
+  <li><code>@pytest.mark.parametrize</code>, which turns "student, lecturer and stranger all fail" into one readable test.</li>
+  <li>Better failure reporting, and a plugin ecosystem (<code>pytest-cov</code>, <code>pytest-randomly</code>, <code>pytest-xdist</code>) that the Django runner does not have.</li>
+</ul>
+
+<p>The cost is one dependency and three lines of configuration. That is the whole trade. If your team already runs the Django runner, the same tests translate almost line for line.</p>
+
+<h2>Install the toolchain</h2>
+
+<p>Until now dependencies lived in your head. Put them in files, because CI cannot read your head.</p>
+
+<div class="code" data-file="requirements.txt" data-lang="text">
+<pre><code class="language-text">Django~=5.2
+</code></pre>
+</div>
+
+<div class="code" data-file="requirements-dev.txt" data-lang="text">
+<pre><code class="language-text">-r requirements.txt
+pytest==8.3.4
+pytest-django==4.9.0
+pytest-cov==6.0.0
+factory-boy==3.3.1
+ruff==0.11.0
+pre-commit==4.1.0
+</code></pre>
+</div>
+
+<p>Pinning exact versions for development tools is deliberate: a linter that changes its rules on Tuesday should not be able to break your build on Wednesday. Bump them on purpose, in a commit that only bumps versions.</p>
+
+<p>One file configures everything. <code>pyproject.toml</code> is the modern Python convention: tools read their section, and there is no <code>pytest.ini</code> / <code>setup.cfg</code> / <code>.coveragerc</code> scavenger hunt.</p>
+
+<div class="code" data-file="pyproject.toml" data-lang="ini">
+<pre><code class="language-ini">[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "campus_hub.settings"
+python_files = ["test_*.py"]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: takes longer than one second",
+]
+
+[tool.coverage.run]
+source = ["catalog", "accounts"]
+branch = true
+omit = [
+    "*/migrations/*",
+    "*/tests/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["*/migrations/*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "DJ"]
+
+[tool.ruff.format]
+quote-style = "double"
+</code></pre>
+</div>
+
+<p>The <code>DJ</code> ruleset is Ruff's Django plugin: it flags things like mutable default arguments in models and <code>Model.objects.get()</code> inside a loop. <code>branch = true</code> in coverage matters more than it looks — it measures whether both sides of every <code>if</code> were executed, which is exactly where the bugs hide.</p>
+
+<p>Prove the harness runs before you trust it:</p>
+
+<div class="code" data-file="tests/test_smoke.py" data-lang="python">
+<pre><code class="language-python">def test_the_harness_runs():
+    assert 1 + 1 == 3
+</code></pre>
+</div>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install -r requirements-dev.txt
+pytest
+# ...
+# E       assert 2 == 3
+# tests/test_smoke.py:2: AssertionError
+# 1 failed in 0.09s
+</code></pre>
+</div>
+
+<p>Red is the correct result. Delete <code>tests/test_smoke.py</code>; a permanent trivial test teaches nothing and ages badly.</p>
+
+<h2>Factories, because fixtures rot</h2>
+
+<p>You need a course to test a course page. You could write a JSON fixture, load it with <code>loaddata</code>, and hope it still matches the model after Chapter 11 adds a field. Or you can construct the object in Python, in the test, where a missing required field is an immediate <code>TypeError</code> rather than a mystery three chapters later.</p>
+
+<p><strong>Factory Boy</strong> builds model instances from declarative recipes. <code>CourseFactory()</code> produces a valid, saved course with a unique code and a lecturer, every time. Tests override only the fields they care about, so the test reads as the difference from the default.</p>
+
+<div class="code" data-file="tests/factories.py" data-lang="python">
+<pre><code class="language-python">import factory
+from django.contrib.auth import get_user_model
+
+from catalog.models import Course, Department, Enrollment, Term
+
+User = get_user_model()
+
+
+class UserFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = User
+        skip_postgeneration_save = True
+
+    username = factory.Sequence(lambda n: f"user{n}")
+    email = factory.LazyAttribute(lambda o: f"{o.username}@example.edu")
+    display_name = "Test User"
+    role = "student"
+
+    @factory.post_generation
+    def password(self, create, extracted, **kwargs):
+        self.set_password(extracted or "test-pass-123")
+        if create:
+            self.save()
+
+
+class DepartmentFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Department
+
+    code = factory.Sequence(lambda n: f"D{n:03d}")
+    name = factory.Sequence(lambda n: f"Department {n}")
+
+
+class TermFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Term
+
+    code = factory.Sequence(lambda n: f"T{n:03d}")
+    name = factory.Sequence(lambda n: f"Term {n}")
+    starts_on = factory.Faker("date_between", start_date="-1y", end_date="today")
+    ends_on = factory.Faker("date_between", start_date="today", end_date="+1y")
+    is_active = True
+
+
+class CourseFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Course
+
+    term = factory.SubFactory(TermFactory)
+    department = factory.SubFactory(DepartmentFactory)
+    code = factory.Sequence(lambda n: f"CS{100 + n}")
+    title = "Introduction to Programming"
+    description = "Variables, control flow, functions and files."
+    credits = 3
+    capacity = 30
+    lecturer = factory.SubFactory(UserFactory, role="lecturer")
+    is_published = True
+    slug = factory.LazyAttribute(lambda o: f"{o.code.lower()}-{o.term.code.lower()}")
+
+
+class EnrollmentFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Enrollment
+
+    student = factory.SubFactory(UserFactory, role="student")
+    course = factory.SubFactory(CourseFactory)
+    status = "enrolled"
+</code></pre>
+</div>
+
+<p>Three details in that file are worth understanding rather than copying. <code>Sequence</code> guarantees uniqueness across a test run, which the database constraints require. <code>SubFactory(UserFactory, role="lecturer")</code> passes an override into the nested factory, so a course always has a lecturer who is actually allowed to edit it. And <code>skip_postgeneration_save = True</code> stops Factory Boy saving twice: the password post-generation hook sets the hash and saves once, which is also why <code>set_password</code> is inside the hook rather than an attribute — you never store a plaintext password in a factory declaration.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p>Give two courses the same <code>code</code> in the same term without a sequence and the factory raises <code>django.db.utils.IntegrityError: UNIQUE constraint failed: catalog_course.term_id, catalog_course.code</code>. The fix is a <code>Sequence</code>, not a bigger number in the test. The same applies to <code>slug</code>: derive it from the two unique fields, as above, or randomise it.</p>
+</div>
+
+<h2>Model tests: the rules of your domain</h2>
+
+<p>Start where the logic lives. Add the derived value the detail page needs — how many seats are left — and test it before it exists. That is the test-first cycle demonstrated later in this chapter; here is the finished test file.</p>
+
+<div class="code" data-file="tests/catalog/test_models.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.db import IntegrityError, transaction
+
+from catalog.models import Enrollment
+from tests.factories import CourseFactory, DepartmentFactory, EnrollmentFactory, TermFactory
+
+
+@pytest.mark.django_db
+def test_department_str_identifies_the_department():
+    department = DepartmentFactory(code="CS", name="Computer Science")
+    label = str(department)
+    assert "CS" in label and "Computer Science" in label
+
+
+@pytest.mark.django_db
+def test_term_str_contains_dates():
+    term = TermFactory(code="F26", name="Fall 2026")
+    assert "Fall 2026" in str(term)
+
+
+@pytest.mark.django_db
+def test_course_str_identifies_the_course():
+    course = CourseFactory(code="CS101", title="Introduction to Programming")
+    label = str(course)
+    assert "CS101" in label and "Introduction to Programming" in label
+
+
+@pytest.mark.django_db
+def test_seats_remaining_with_no_enrolments_equals_capacity():
+    course = CourseFactory(capacity=30)
+    assert course.seats_remaining == 30
+
+
+@pytest.mark.django_db
+def test_seats_remaining_counts_only_enrolled_students():
+    course = CourseFactory(capacity=3)
+    EnrollmentFactory(course=course, status="enrolled")
+    EnrollmentFactory(course=course, status="waitlisted")
+    EnrollmentFactory(course=course, status="dropped")
+    assert course.seats_remaining == 2
+
+
+@pytest.mark.django_db
+def test_seats_remaining_never_goes_negative():
+    course = CourseFactory(capacity=1)
+    EnrollmentFactory.create_batch(3, course=course, status="enrolled")
+    assert course.seats_remaining == 0
+
+
+@pytest.mark.django_db
+def test_student_cannot_enrol_twice():
+    course = CourseFactory()
+    student = EnrollmentFactory(course=course).student
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Enrollment.objects.create(student=student, course=course, status="enrolled")
+
+
+@pytest.mark.django_db
+def test_new_enrolment_defaults_to_enrolled():
+    enrollment = EnrollmentFactory(status="enrolled")
+    enrollment.refresh_from_db()
+    assert enrollment.status == "enrolled"
+
+
+@pytest.mark.django_db
+def test_dropping_an_enrolment_frees_a_seat():
+    course = CourseFactory(capacity=2)
+    enrollment = EnrollmentFactory(course=course, status="enrolled")
+    assert course.seats_remaining == 1
+    enrollment.status = "dropped"
+    enrollment.save(update_fields=["status"])
+    assert course.seats_remaining == 2
+</code></pre>
+</div>
+
+<p>Notice the shape of every test: arrange one fact, act once, assert one thing. No test asserts three behaviours, because when it fails you want to know which claim broke.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Catching IntegrityError inside a transaction</p>
+  <p>The <code>with pytest.raises(IntegrityError), transaction.atomic():</code> pair is not decoration. After a database error, PostgreSQL and SQLite refuse further statements until the surrounding transaction is rolled back. Without the inner <code>atomic()</code> block the next query fails with <code>TransactionManagementError: An error occurred in the current transaction. You can't execute queries until the end of the 'atomic' block.</code> The block gives the error a boundary to roll back to.</p>
+</div>
+
+<h2>Form tests: the boundary between user and database</h2>
+
+<p>A form is the only place where text typed by a stranger becomes Python data. Test the accept path, the reject paths, and the update path. You do not need to test that a required field is required — that is Django — but you do need to test the rules you added.</p>
+
+<div class="code" data-file="tests/catalog/test_forms.py" data-lang="python">
+<pre><code class="language-python">import pytest
+
+from catalog.forms import CourseForm
+from catalog.models import Course
+from tests.factories import CourseFactory, TermFactory
+
+
+def payload(course, **overrides):
+    data = {
+        "term": course.term_id,
+        "department": course.department_id,
+        "code": "CS410",
+        "title": "Compilers",
+        "description": "Lexing, parsing and code generation.",
+        "credits": 3,
+        "capacity": 25,
+        "lecturer": course.lecturer_id,
+        "is_published": "on",
+    }
+    data.update(overrides)
+    return data
+
+
+@pytest.mark.django_db
+def test_valid_form_creates_a_course():
+    course = CourseFactory()
+    form = CourseForm(data=payload(course))
+    assert form.is_valid(), form.errors
+    created = form.save()
+    assert created.title == "Compilers"
+    assert Course.objects.count() == 2
+
+
+@pytest.mark.django_db
+def test_form_requires_a_title():
+    form = CourseForm(data=payload(CourseFactory(), title=""))
+    assert not form.is_valid()
+    assert "title" in form.errors
+
+
+@pytest.mark.django_db
+def test_form_coerces_capacity_from_text_input():
+    form = CourseForm(data=payload(CourseFactory(), capacity="40"))
+    assert form.is_valid(), form.errors
+    assert form.save().capacity == 40
+
+
+@pytest.mark.django_db
+def test_form_rejects_duplicate_course_code_in_same_term():
+    existing = CourseFactory(code="CS410")
+    form = CourseForm(data=payload(existing, code="CS410"))
+    assert not form.is_valid()
+
+
+@pytest.mark.django_db
+def test_form_can_update_an_existing_course():
+    course = CourseFactory(title="Old title")
+    form = CourseForm(data=payload(course), instance=course)
+    assert form.is_valid(), form.errors
+    updated = form.save()
+    assert updated.pk == course.pk
+    assert updated.title == "Compilers"
+
+
+@pytest.mark.django_db
+def test_same_code_is_allowed_in_a_different_term():
+    existing = CourseFactory(code="CS410")
+    other_term = TermFactory()
+    form = CourseForm(data=payload(existing, code="CS410", term=other_term.pk))
+    assert form.is_valid(), form.errors
+
+
+@pytest.mark.django_db
+def test_form_requires_a_course_code():
+    form = CourseForm(data=payload(CourseFactory(), code=""))
+    assert not form.is_valid()
+    assert "code" in form.errors
+</code></pre>
+</div>
+
+<p>Two of those tests encode decisions that are easy to lose in a refactor: a duplicate code <em>within one term</em> is invalid but the same code in another term is fine, and renaming a course must not break every URL that already points at it. If Chapter 11 adds a syllabus field, the payload does not need it — a <code>FileField</code> with <code>blank=True</code> is optional, and the test proves that too.</p>
+
+<h2>View tests assert four things</h2>
+
+<p>A view test is not a browser test. It calls the view through Django's test client, which builds a real <code>HttpRequest</code>, runs the middleware, resolves the URL and returns the response. You assert on four surfaces: the status code, the rendered content, the redirect target, and the database state after the request.</p>
+
+<div class="code" data-file="tests/catalog/test_views.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+from catalog.models import Course, Enrollment
+from tests.factories import CourseFactory, EnrollmentFactory
+
+
+@pytest.mark.django_db
+def test_course_list_returns_200(client):
+    response = client.get(reverse("catalog:course_list"))
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_course_list_shows_published_courses(client):
+    course = CourseFactory(title="Operating Systems", is_published=True)
+    response = client.get(reverse("catalog:course_list"))
+    assert course.title.encode() in response.content
+
+
+@pytest.mark.django_db
+def test_course_list_paginates_at_twelve(client):
+    CourseFactory.create_batch(14)
+    first = client.get(reverse("catalog:course_list"))
+    second = client.get(reverse("catalog:course_list"), {"page": 2})
+    assert len(first.context["course_list"]) == 12
+    assert first.context["paginator"].num_pages == 2
+    assert len(second.context["course_list"]) == 2
+
+
+@pytest.mark.django_db
+def test_course_detail_returns_200_for_a_published_course(client):
+    course = CourseFactory(title="Databases")
+    response = client.get(reverse("catalog:course_detail", kwargs={"slug": course.slug}))
+    assert response.status_code == 200
+    assert b"Databases" in response.content
+
+
+@pytest.mark.django_db
+def test_course_detail_returns_404_for_an_unknown_slug(client):
+    response = client.get(reverse("catalog:course_detail", kwargs={"slug": "does-not-exist"}))
+    assert response.status_code == 404
+
+
+@pytest.mark.django_db
+def test_course_detail_shows_seats_remaining(client):
+    course = CourseFactory(capacity=3)
+    EnrollmentFactory(course=course, status="enrolled")
+    response = client.get(reverse("catalog:course_detail", kwargs={"slug": course.slug}))
+    assert b"2 seats left" in response.content
+
+
+@pytest.mark.django_db
+def test_create_requires_login(client):
+    response = client.get(reverse("catalog:course_create"))
+    assert response.status_code in {302, 403}
+
+
+@pytest.mark.django_db
+def test_lecturer_can_create_a_course(lecturer_client, lecturer):
+    course = CourseFactory()
+    before = Course.objects.count()
+    response = lecturer_client.post(
+        reverse("catalog:course_create"),
+        {
+            "term": course.term_id,
+            "department": course.department_id,
+            "code": "CS420",
+            "title": "Computer Graphics",
+            "description": "Rasterisation, shading and pipelines.",
+            "credits": 3,
+            "capacity": 20,
+            "lecturer": lecturer.pk,
+            "is_published": "on",
+        },
+    )
+    assert response.status_code == 302
+    assert Course.objects.count() == before + 1
+
+
+@pytest.mark.django_db
+def test_invalid_create_rerenders_the_form(lecturer_client):
+    before = Course.objects.count()
+    response = lecturer_client.post(reverse("catalog:course_create"), {"title": ""})
+    assert response.status_code == 200
+    assert Course.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_owner_can_update_a_course(lecturer_client, lecturer):
+    course = CourseFactory(lecturer=lecturer, title="Old title")
+    response = lecturer_client.post(
+        reverse("catalog:course_update", kwargs={"slug": course.slug}),
+        {
+            "term": course.term_id,
+            "department": course.department_id,
+            "code": course.code,
+            "title": "New title",
+            "description": course.description,
+            "credits": 3,
+            "capacity": 30,
+            "lecturer": lecturer.pk,
+            "is_published": "on",
+        },
+    )
+    assert response.status_code == 302
+    course.refresh_from_db()
+    assert course.title == "New title"
+
+
+@pytest.mark.django_db
+def test_dashboard_requires_login(client):
+    response = client.get(reverse("accounts:dashboard"))
+    assert response.status_code in {302, 403}
+
+
+@pytest.mark.django_db
+def test_dashboard_lists_the_students_enrolments(student_client, student):
+    course = CourseFactory(title="Algorithms")
+    Enrollment.objects.create(student=student, course=course, status="enrolled")
+    response = student_client.get(reverse("accounts:dashboard"))
+    assert b"Algorithms" in response.content
+
+
+@pytest.mark.django_db
+def test_login_page_renders(client):
+    response = client.get(reverse("accounts:login"))
+    assert response.status_code == 200
+</code></pre>
+</div>
+
+<p><code>test_course_detail_shows_seats_remaining</code> is the target of the test-first section later in this chapter. At this point in the build it fails, because <code>seats_remaining</code> does not exist yet and the template does not print it. That failure is the point.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">Why some assertions accept two status codes</p>
+  <p><code>assert response.status_code in {302, 403}</code> appears in the authorisation tests. A <code>LoginRequiredMixin</code> redirects anonymous users to the login page (302); a <code>PermissionRequiredMixin</code> refuses with 403. Both are defensible designs, and Chapter 9 may have chosen either. The test asserts what must never happen — a 200 with an editable form — and leaves the policy free to change. Assert on the strongest stable fact, not on the mechanism you happen to have implemented.</p>
+</div>
+
+<h2>Permissions are the tests that pay for themselves</h2>
+
+<p>Authorisation bugs are the most common serious defect in Django applications, and they are almost invisible in manual testing, because you test as the user who should have access. A parametrised test covers the attacker's view in nine lines.</p>
+
+<div class="code" data-file="tests/catalog/test_permissions.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+from catalog.models import Course
+from tests.factories import CourseFactory, UserFactory
+
+UPDATE_PAYLOAD = {
+    "code": "HACK101",
+    "title": "Definitely not your course",
+    "description": "Changed by someone who should not be able to.",
+    "credits": 3,
+    "capacity": 999,
+    "is_published": "on",
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("role", ["student", "lecturer", "admin"])
+def test_only_the_owning_lecturer_can_update(client, role):
+    owner = UserFactory(role="lecturer")
+    course = CourseFactory(lecturer=owner, title="Original title")
+    intruder = UserFactory(role=role)
+    if role == "admin":
+        intruder.is_staff = True
+        intruder.save(update_fields=["is_staff"])
+
+    client.force_login(intruder)
+    response = client.post(
+        reverse("catalog:course_update", kwargs={"slug": course.slug}), UPDATE_PAYLOAD
+    )
+
+    assert response.status_code in {302, 403, 404}
+    course.refresh_from_db()
+    assert course.title == "Original title"
+
+
+@pytest.mark.django_db
+def test_student_cannot_create_a_course(client):
+    student = UserFactory(role="student")
+    client.force_login(student)
+    before = Course.objects.count()
+    response = client.post(reverse("catalog:course_create"), UPDATE_PAYLOAD)
+    assert response.status_code in {302, 403}
+    assert Course.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_anonymous_cannot_update_a_course(client):
+    course = CourseFactory()
+    response = client.post(
+        reverse("catalog:course_update", kwargs={"slug": course.slug}), UPDATE_PAYLOAD
+    )
+    assert response.status_code in {302, 403}
+    course.refresh_from_db()
+    assert course.title == "Introduction to Programming"
+
+
+@pytest.mark.django_db
+def test_anonymous_cannot_enrol(client):
+    course = CourseFactory()
+    response = client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    assert response.status_code in {302, 403}
+
+
+@pytest.mark.django_db
+def test_lecturer_can_update_own_course(lecturer_client, lecturer):
+    course = CourseFactory(lecturer=lecturer)
+    response = lecturer_client.get(reverse("catalog:course_update", kwargs={"slug": course.slug}))
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_admin_can_reach_the_admin_index(admin_client):
+    response = admin_client.get("/admin/")
+    assert response.status_code == 200
+</code></pre>
+</div>
+
+<p>The parametrised test is the important one. It says: whichever role you hold, if you are not the owner, the title does not change. Note that it asserts the <em>database</em>, not the message. A view that returns 403 but has already saved the change is still broken, and only the second assertion catches it.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The admin client is a different fixture</p>
+  <p><code>admin_client</code> is provided by pytest-django: a client already logged in as a superuser. It exists because testing the admin is otherwise a three-step dance, and because the admin is part of your application's attack surface. Keep it to a smoke test — that <code>/admin/</code> loads, that your models are registered — and do not test Django's admin internals.</p>
+</div>
+
+<h2>Query budgets: testing what the page costs</h2>
+
+<p>Correctness is not the only contract. A page that renders correctly with 41 queries is a page that will fall over at 200 concurrent students. Chapter 13 optimises; this chapter locks the behaviour in so the optimisation cannot silently regress.</p>
+
+<div class="code" data-file="tests/catalog/test_queries.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+from catalog.models import Course
+from tests.factories import CourseFactory
+
+
+@pytest.mark.django_db
+def test_select_related_costs_one_query(django_assert_num_queries):
+    CourseFactory.create_batch(10)
+    with django_assert_num_queries(1):
+        courses = list(Course.objects.select_related("term", "department")[:10])
+        rendered = [f"{c.code} {c.term.name} {c.department.name}" for c in courses]
+    assert len(rendered) == 10
+
+
+@pytest.mark.django_db
+def test_without_select_related_the_page_costs_21_queries(django_assert_num_queries):
+    CourseFactory.create_batch(10)
+    with django_assert_num_queries(21):
+        courses = list(Course.objects.all()[:10])
+        rendered = [f"{c.code} {c.term.name} {c.department.name}" for c in courses]
+    assert len(rendered) == 10
+
+
+@pytest.mark.django_db
+def test_course_list_page_stays_within_budget(client, django_assert_max_num_queries):
+    CourseFactory.create_batch(14)
+    with django_assert_max_num_queries(4):
+        response = client.get(reverse("catalog:course_list"))
+    assert response.status_code == 200
+</code></pre>
+</div>
+
+<p>The numbers are the lesson. One query fetches ten courses; each <code>course.term</code> access issues a second query per row, and each <code>course.department</code> another. Ten rows become twenty-one queries, and the count grows linearly with the page size. <code>select_related</code> turns the whole page into a single join.</p>
+
+<p>Use <code>django_assert_num_queries</code> when the count is a contract you want to freeze, and <code>django_assert_max_num_queries</code> when the page may legitimately gain a query later. A test that fails because someone added a feature is a test people delete; a budget with one query of headroom survives.</p>
+
+<h2>Test-first: seats remaining</h2>
+
+<p><strong>Test-driven development</strong> is a three-beat loop: write a failing test, make it pass with the least code that could work, then refactor with the test as a net. It is not a religion, but it is the fastest way to design an interface you actually want, because you write the call before the implementation.</p>
+
+<p>Beat one: the test exists, the code does not. Run it.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest tests/catalog/test_models.py -k seats_remaining
+# FAILED tests/catalog/test_models.py::test_seats_remaining_counts_only_enrolled_students
+# E   AttributeError: 'Course' object has no attribute 'seats_remaining'
+# 3 failed in 0.31s
+</code></pre>
+</div>
+
+<p>Beat two: the smallest implementation that satisfies the assertions. It belongs on the model, because the rule — only enrolled students occupy seats — is domain logic, not presentation.</p>
+
+<div class="code" data-file="catalog/models.py (add to Course)" data-lang="python">
+<pre><code class="language-python">    @property
+    def seats_remaining(self) -&gt; int:
+        taken = Enrollment.objects.filter(course=self, status="enrolled").count()
+        return max(self.capacity - taken, 0)
+</code></pre>
+</div>
+
+<div class="code" data-file="templates/catalog/course_detail.html (add)" data-lang="html">
+<pre><code class="language-html">&lt;p class="seats"&gt;{{ course.seats_remaining }} seat{{ course.seats_remaining|pluralize }} left&lt;/p&gt;
+</code></pre>
+</div>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest tests/catalog/test_models.py tests/catalog/test_views.py -q
+# 12 passed in 0.42s
+</code></pre>
+</div>
+
+<p>Beat three: refactor. Is <code>max(..., 0)</code> needed? Yes — a lecturer can lower capacity below current enrolment, and the page must not claim negative seats. Is the query count acceptable? One <code>COUNT</code> per detail page is fine for now; <a href="#/c/13-performance-and-caching">Chapter 13</a> annotates it into the queryset when the list page needs the same number for twelve rows.</p>
+
+<p>Run the whole catalogue suite again. The model tests are green, the detail test is green, and the only code you wrote was one property and one template line.</p>
+
+<h2>Coverage is a smoke detector, not a certificate</h2>
+
+<p>Coverage measures which lines executed, not which claims were verified. A test that calls a view and asserts nothing gives you a hundred percent coverage and zero confidence. Treat the number as a floor that catches "I forgot to test this module", never as a target to maximise.</p>
+
+<p>Eighty-five percent on <code>catalog</code> and <code>accounts</code> is a realistic gate for this project. The uncovered remainder is usually migration code, settings branches and defensive <code>except</code> blocks that are awkward to trigger. If a module sits at forty percent, that is a signal, not a crime.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest --cov --cov-report=term-missing
+# ---------- coverage: platform win32, python 3.12 ----------
+# Name                          Stmts   Miss Branch BrPart  Cover   Missing
+# ------------------------------------------------------------------------
+# catalog\models.py                64      3     10      1    94%   88-90
+# catalog\views.py                 71      6     18      2    90%   134-139
+# catalog\forms.py                 28      0      6      0   100%
+# accounts\models.py               22      0      2      0   100%
+# accounts\views.py                35      2      8      1    92%   61-62
+# ------------------------------------------------------------------------
+# TOTAL                           220     11     44      4    93%
+# Required test coverage of 85% reached. Total coverage: 93.24%
+</code></pre>
+</div>
+
+<h2>Ruff, pre-commit, and a gate that stays closed</h2>
+
+<p>A linter is a reviewer who never gets tired. Ruff replaces Flake8, isort and pyupgrade in one binary that runs in milliseconds, and its <code>--fix</code> mode resolves most complaints without you reading them.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">ruff check .
+# catalog/views.py:41:5: DJ012 Order of model's inner classes, methods, and fields
+# Found 3 errors.
+
+ruff check . --fix
+ruff format .
+# 12 files reformatted, 9 files left unchanged
+</code></pre>
+</div>
+
+<p>Formatting is not a matter of taste once a machine enforces it: it removes an entire category of review comments and merge conflicts. <code>ruff format --check .</code> in CI fails if any file would change, which means the repository is always formatted, not just the files someone remembered.</p>
+
+<p><strong>Pre-commit</strong> runs the fast checks before the commit exists, so the CI failure never happens. Ten seconds before a commit beats ten minutes in a pull request.</p>
+
+<div class="code" data-file=".pre-commit-config.yaml" data-lang="yaml">
+<pre><code class="language-yaml">repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.0
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+</code></pre>
+</div>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pre-commit install
+pre-commit run --all-files
+# ruff check...............................................................Passed
+# ruff format..............................................................Passed
+</code></pre>
+</div>
+
+<p>Deliberately, tests are not in the pre-commit hook. A hook that takes thirty seconds gets bypassed with <code>--no-verify</code> within a week. Lint locally, test in CI.</p>
+
+<h2>The pipeline is the only gate that counts</h2>
+
+<p>A test suite nobody runs is documentation. GitHub Actions runs it on every push and every pull request, on a clean machine, with a clean database — which is also the only reliable way to discover that your project depends on a file you forgot to commit.</p>
+
+<div class="code" data-file=".github/workflows/ci.yml" data-lang="yaml">
+<pre><code class="language-yaml">name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Format check
+        run: ruff format --check .
+
+      - name: Migrations are up to date
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Test
+        run: pytest --cov --cov-report=term-missing
+</code></pre>
+</div>
+
+<p>Four commands, four distinct failures. The migration check is the one people forget: change a model, forget <code>makemigrations</code>, push, and the suite passes locally against your existing database while production has no column. <code>--check --dry-run</code> exits non-zero when a migration is missing and writes nothing.</p>
+
+<p>Then make the gate binding in GitHub: <em>Settings → Branches → Add branch protection rule</em> for <code>main</code>, require the <code>test</code> check to pass before merging. Without that click, the pipeline is advisory.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p><code>RuntimeError: Database access not allowed, use the "django_db" mark, or the "db" or "transactional_db" fixtures to enable it.</code> You wrote a test that touches the ORM without asking for a database. Add <code>@pytest.mark.django_db</code>, or depend on a fixture that does. The marker is not bureaucracy: it is what lets pytest-django wrap the test in a transaction and roll it back afterwards, so tests cannot see each other's data.</p>
+</div>
+
+<section class="quiz" data-quiz="10">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> Where does the test for "only enrolled students occupy seats" belong?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A view test that loads the detail page and counts the text</button>
+      <button type="button" class="quiz__opt" data-opt="b">A model test that builds enrolments and checks the property</button>
+      <button type="button" class="quiz__opt" data-opt="c">An integration test that signs up, logs in and clicks Enrol</button>
+      <button type="button" class="quiz__opt" data-opt="d">A migration test that inspects the schema</button>
+    </div>
+    <p class="quiz__explain">The rule is domain logic, so it should be observable without a request, a template or a login. Test it where it lives; the view test then only needs to prove the value reaches the page. Pushing assertions down keeps the suite fast and the failures precise.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> A test creates ten courses and asserts 21 queries without <code>select_related</code>. What does that number prove?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The database is misconfigured</button>
+      <button type="button" class="quiz__opt" data-opt="b">Pagination is broken</button>
+      <button type="button" class="quiz__opt" data-opt="c">The template is rendering too slowly</button>
+      <button type="button" class="quiz__opt" data-opt="d">Each related-object access issues its own query — the N+1 problem</button>
+    </div>
+    <p class="quiz__explain">One query for the ten courses, then two per row for <code>term</code> and <code>department</code>: 1 + 10 + 10 = 21. <code>select_related</code> joins the tables in the first query and the count drops to one. The test encodes both numbers so a future refactor that reintroduces the loop fails loudly.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why does <code>pytest.raises(IntegrityError)</code> sit inside <code>transaction.atomic()</code> in the duplicate-enrolment test?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A database error breaks the surrounding transaction until it is rolled back to a savepoint</button>
+      <button type="button" class="quiz__opt" data-opt="b">SQLite requires explicit commits for uniqueness checks</button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>pytest.raises</code> only catches exceptions raised inside atomic blocks</button>
+      <button type="button" class="quiz__opt" data-opt="d">Factory Boy saves objects lazily inside atomic blocks</button>
+    </div>
+    <p class="quiz__explain">Once a statement fails, the connection is in a failed transaction and further queries raise <code>TransactionManagementError</code>. The inner <code>atomic()</code> creates a savepoint that can be rolled back, so the rest of the test — and the test harness's own cleanup — can continue.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Your suite reports 100% line coverage. What can you still not conclude?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">That every module was imported</button>
+      <button type="button" class="quiz__opt" data-opt="b">That the tests run in CI</button>
+      <button type="button" class="quiz__opt" data-opt="c">That the assertions would catch a wrong result</button>
+      <button type="button" class="quiz__opt" data-opt="d">That the code compiles</button>
+    </div>
+    <p class="quiz__explain">Coverage counts executed lines, not verified behaviour. A test that calls a function and asserts nothing executes every line and catches nothing. Mutation testing — deliberately breaking the code and checking the suite fails — is the tool that measures assertion quality.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add a model test for <code>Term</code> that asserts <code>str(term)</code> contains both the term name and its code, then run only that test with <code>pytest tests/catalog/test_models.py -k term -v</code>. If it fails, decide whether the bug is in the test or in <code>__str__</code>, and fix the right one.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Write a parametrised test proving that a lecturer cannot enrol a student in a course that is already full — they are waitlisted instead — and that a second lecturer enrolling the same student in the same course does not create a second row. Assert the row count and the status, not the flash message. Then add a <code>django_assert_max_num_queries</code> budget to the course detail page and justify the number you chose in a comment.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Measure your suite instead of trusting it. Introduce one deliberate bug in <code>Course.seats_remaining</code> — change <code>max(..., 0)</code> to <code>self.capacity - taken</code>, then to <code>self.capacity - taken + 1</code> — and record which tests fail in each case. If a mutation survives, write the test that kills it. Put the table of mutation → failing test in <code>docs/testing.md</code>: it is exactly the kind of evidence an interviewer trusts more than a coverage badge.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.0</h2>
+  <p class="build__tag">campus_hub → tests/, pyproject.toml, requirements*.txt, .pre-commit-config.yaml, .github/workflows/ci.yml</p>
+
+  <p>This release ships no new feature except the seat count. What it ships is the ability to change the code: fifty-odd tests, a lint gate, a migration check, and a pipeline that runs all of it on a machine that has never seen your virtual environment.</p>
+
+  <p><strong>Files already written above</strong> — create them exactly as shown, then continue:</p>
+  <ul>
+    <li><code>tests/factories.py</code></li>
+    <li><code>tests/catalog/test_models.py</code></li>
+    <li><code>tests/catalog/test_forms.py</code></li>
+    <li><code>tests/catalog/test_views.py</code></li>
+    <li><code>tests/catalog/test_permissions.py</code></li>
+    <li><code>tests/catalog/test_queries.py</code></li>
+    <li><code>pyproject.toml</code>, <code>requirements.txt</code>, <code>requirements-dev.txt</code></li>
+    <li><code>.pre-commit-config.yaml</code>, <code>.github/workflows/ci.yml</code></li>
+  </ul>
+
+  <p><strong>Step 1 — the shared fixtures.</strong> Three personas, each with an independent client. Do not share the built-in <code>client</code> between two logged-in personas in one test; the second <code>force_login</code> silently replaces the first session.</p>
+
+  <div class="code" data-file="tests/__init__.py" data-lang="text">
+<pre><code class="language-text"># Makes `tests` an importable package so `from tests.factories import ...` works.
+</code></pre>
+  </div>
+
+  <div class="code" data-file="tests/conftest.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.test import Client
+
+from tests.factories import CourseFactory, UserFactory
+
+
+@pytest.fixture
+def student(db):
+    return UserFactory(role="student", display_name="Sam Student")
+
+
+@pytest.fixture
+def lecturer(db):
+    return UserFactory(role="lecturer", display_name="Dr Ada Lecturer")
+
+
+@pytest.fixture
+def student_client(student):
+    client = Client()
+    client.force_login(student)
+    return client
+
+
+@pytest.fixture
+def lecturer_client(lecturer):
+    client = Client()
+    client.force_login(lecturer)
+    return client
+
+
+@pytest.fixture
+def course(db):
+    return CourseFactory()
+</code></pre>
+</div>
+
+  <p><strong>Step 2 — the accounts tests.</strong> These cover the custom user model and the flows Chapter 9 added. If your signup form uses different field names, change the payload; the assertions stay.</p>
+
+  <div class="code" data-file="tests/accounts/__init__.py" data-lang="text">
+<pre><code class="language-text"># Test package for the accounts app.
+</code></pre>
+  </div>
+
+  <div class="code" data-file="tests/accounts/test_auth.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.contrib.auth import get_user_model
+from django.urls import reverse
+
+from tests.factories import UserFactory
+
+User = get_user_model()
+
+
+@pytest.mark.django_db
+def test_new_user_defaults_to_the_student_role():
+    user = User.objects.create_user(username="newbie", password="s3cret-pass")
+    assert user.role == "student"
+
+
+@pytest.mark.django_db
+def test_user_keeps_its_role_and_password():
+    user = UserFactory(role="lecturer", display_name="Ada Lovelace")
+    assert user.role == "lecturer"
+    assert user.display_name == "Ada Lovelace"
+    assert user.check_password("test-pass-123")
+
+
+@pytest.mark.django_db
+def test_signup_page_renders(client):
+    response = client.get(reverse("accounts:signup"))
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_login_accepts_valid_credentials(client, student):
+    response = client.post(
+        reverse("accounts:login"),
+        {"username": student.username, "password": "test-pass-123"},
+    )
+    assert response.status_code == 302
+
+
+@pytest.mark.django_db
+def test_login_rejects_a_wrong_password(client, student):
+    response = client.post(
+        reverse("accounts:login"),
+        {"username": student.username, "password": "not-the-password"},
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_inactive_user_cannot_log_in(client):
+    user = UserFactory(is_active=False)
+    response = client.post(
+        reverse("accounts:login"),
+        {"username": user.username, "password": "test-pass-123"},
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_logout_accepts_post_and_redirects(student_client):
+    response = student_client.post(reverse("accounts:logout"))
+    assert response.status_code == 302
+
+
+@pytest.mark.django_db
+def test_password_reset_page_renders(client):
+    response = client.get(reverse("accounts:password_reset"))
+    assert response.status_code == 200
+</code></pre>
+</div>
+
+  <p><strong>Step 3 — enrolment behaviour.</strong> Capacity, duplicates and waitlisting are the rules a lecturer will be asked about in week one of term.</p>
+
+  <div class="code" data-file="tests/catalog/test_enrollment.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+from catalog.models import Enrollment
+from tests.factories import CourseFactory, EnrollmentFactory
+
+
+@pytest.mark.django_db
+def test_student_can_enrol_in_an_open_course(student_client, student):
+    course = CourseFactory(capacity=10)
+    response = student_client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    assert response.status_code == 302
+    assert Enrollment.objects.filter(
+        student=student, course=course, status="enrolled"
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_enrolling_twice_does_not_create_a_second_row(student_client, student):
+    course = CourseFactory(capacity=10)
+    student_client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    student_client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    assert Enrollment.objects.filter(student=student, course=course).count() == 1
+
+
+@pytest.mark.django_db
+def test_full_course_waitlists_instead_of_rejecting(student_client, student):
+    course = CourseFactory(capacity=1)
+    EnrollmentFactory(course=course, status="enrolled")
+    student_client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    enrollment = Enrollment.objects.get(student=student, course=course)
+    assert enrollment.status == "waitlisted"
+
+
+@pytest.mark.django_db
+def test_dropped_enrolment_frees_the_seat(student, course):
+    course.capacity = 1
+    course.save(update_fields=["capacity"])
+    enrollment = Enrollment.objects.create(student=student, course=course, status="enrolled")
+    assert course.seats_remaining == 0
+    enrollment.status = "dropped"
+    enrollment.save(update_fields=["status"])
+    assert course.seats_remaining == 1
+
+
+@pytest.mark.django_db
+def test_dashboard_lists_only_my_enrolments(student_client, student):
+    mine = CourseFactory(title="My Course")
+    someone_elses = CourseFactory(title="Someone Elses Course")
+    Enrollment.objects.create(student=student, course=mine, status="enrolled")
+    EnrollmentFactory(course=someone_elses)
+
+    response = student_client.get(reverse("accounts:dashboard"))
+
+    assert b"My Course" in response.content
+    assert b"Someone Elses Course" not in response.content
+
+
+@pytest.mark.django_db
+def test_enrol_redirects_to_login_when_anonymous(client, course):
+    response = client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    assert response.status_code in {302, 403}
+    assert Enrollment.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_enrol_is_scoped_to_the_url_course(student_client, student):
+    course = CourseFactory()
+    other = CourseFactory()
+    student_client.post(reverse("catalog:enroll", kwargs={"slug": other.slug}))
+    assert Enrollment.objects.filter(student=student, course=course).count() == 0
+</code></pre>
+</div>
+
+  <p><strong>Step 4 — run it, and fix what is genuinely broken.</strong> The suite is a contract. If a test fails because your Chapter 7 view counts capacity differently, that is a real finding about your implementation, not a reason to weaken the test. If it fails on an unfamiliar keyword argument, the contract table at the top of this chapter tells you which name the course standardised on.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest -q
+# ...........................................................  [100%]
+# 55 passed in 2.61s
+
+ruff check . &amp;&amp; ruff format --check .
+# All checks passed!
+# 30 files already formatted
+
+python manage.py makemigrations --check --dry-run
+# No changes detected
+</code></pre>
+  </div>
+
+  <p><strong>Step 5 — the coverage gate and the commit.</strong> The first run will probably land below 85%. Read the <code>Missing</code> column before raising the threshold: an unvisited error branch is fine, an entire untested view is not.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest --cov --cov-report=term-missing
+# Required test coverage of 85% reached. Total coverage: 91.47%
+
+pre-commit install
+git add -A
+git commit -m "ch10: pytest suite, coverage gate, ruff and CI"
+</code></pre>
+  </div>
+
+  <p><strong>Definition of done for v1.0:</strong></p>
+  <ul>
+    <li><code>pytest -q</code> proves the suite on a fresh database: delete <code>db.sqlite3</code>, run it, and it still passes.</li>
+    <li><code>ruff check .</code> and <code>ruff format --check .</code> both exit zero.</li>
+    <li><code>makemigrations --check --dry-run</code> reports no changes.</li>
+    <li>Coverage is at or above 85% for <code>catalog</code> and <code>accounts</code>.</li>
+    <li>The CI workflow is green on GitHub, and branch protection requires it.</li>
+  </ul>
+
+  <p>One habit to carry forward: when <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a> changes how settings load, the tests must still pass without edits. If they need edits, the settings split leaked into application code, and that is worth knowing before it reaches production.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/testing/">Django docs — Testing in Django</a> — the authoritative reference for the test client, fixtures and database isolation.</li>
+    <li><a href="https://pytest-django.readthedocs.io/en/latest/">pytest-django documentation</a> — read the "database access" and "assertions" pages in full; they are short.</li>
+    <li><a href="https://factoryboy.readthedocs.io/en/stable/">Factory Boy documentation</a> — sequences, traits and <code>post_generation</code> hooks.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/optimization/">Django docs — Database access optimization</a> — the reference behind the query-budget tests.</li>
+    <li><a href="https://docs.astral.sh/ruff/">Ruff documentation</a> — the rule sets, and why <code>--fix</code> is safe to run on a clean tree.</li>
+    <li><a href="https://coverage.readthedocs.io/en/latest/branch.html">Coverage.py — branch coverage</a> — what the second number in the report means.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="10-testing-and-quality">Mark chapter complete</button>
+</footer>

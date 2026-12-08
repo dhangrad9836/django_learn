@@ -1,0 +1,749 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 2 · Data <span class="dot"></span> <span>Week 5</span></p>
+  <h1>QuerySets in depth</h1>
+  <p class="lede">A QuerySet is not a list of rows. It is a description of a query that has not run yet, and almost every performance problem in a Django application comes from not knowing when that description becomes SQL. This chapter makes the timing visible, then uses it to build a searchable catalogue whose cost stays constant as the database grows.</p>
+  <ul class="meta-row">
+    <li>Chapter 05</li>
+    <li>Intermediate</li>
+    <li>120 minutes</li>
+    <li>CampusHub v0.5</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Say exactly when a QuerySet executes, and predict the SQL that a given chain will produce.</li>
+    <li>Use field lookups, <code>Q</code> objects and <code>F</code> expressions to express filters and atomic updates without Python loops.</li>
+    <li>Diagnose an N+1 query problem, measure it with <code>assertNumQueries</code>, and fix it with <code>select_related</code> or <code>prefetch_related</code>.</li>
+    <li>Choose between <code>aggregate()</code> and <code>annotate()</code>, and read the difference in the generated SQL.</li>
+    <li>Write a stats bar for the course list in a single query, and state a query budget for a page.</li>
+    <li>Explain what <code>transaction.atomic()</code> guarantees and when row locking is necessary.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 04 complete: <code>Department</code>, <code>Term</code> and <code>Course</code> migrated, and <code>seed_catalog</code> producing six courses.</li>
+    <li>You can read a traceback and use <code>python manage.py shell</code>. You will live in the shell for the next two hours.</li>
+    <li>Nothing new to install. Every measurement in this chapter uses tools Django already ships.</li>
+  </ul>
+</section>
+
+<h2>A QuerySet is a promise, not a result</h2>
+
+<p>This line executes no SQL at all:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from catalog.models import Course
+&gt;&gt;&gt; qs = Course.objects.filter(credits__gte=4).order_by("-credits")
+&gt;&gt;&gt; type(qs)
+&lt;class 'django.db.models.query.QuerySet'&gt;
+</code></pre>
+</div>
+
+<p>Django has built an object that remembers three things: the model, the filters, and the ordering. Nothing has touched the database. The SQL is assembled when the QuerySet is <strong>evaluated</strong>, and there are only a handful of things that evaluate it:</p>
+
+<ul>
+  <li><strong>Iteration</strong> — <code>for course in qs</code>.</li>
+  <li><strong>Conversion</strong> — <code>list(qs)</code>, <code>tuple(qs)</code>, <code>dict(qs.values_list(...))</code>.</li>
+  <li><strong>Indexing with a step or negative index</strong> — <code>qs[0]</code> is special (it becomes <code>LIMIT 1</code>), but <code>qs[2:]</code> and <code>qs[-1]</code> force the full result.</li>
+  <li><strong>Truth testing</strong> — <code>if qs:</code> evaluates every row. Use <code>qs.exists()</code> instead.</li>
+  <li><strong><code>len(qs)</code></strong> — loads all rows, then counts them. <code>qs.count()</code> runs <code>SELECT COUNT(*)</code> without loading anything.</li>
+  <li><strong>Printing or repr in the shell</strong>, and <strong>rendering in a template</strong>.</li>
+  <li>Explicit calls: <code>qs.first()</code>, <code>qs.get()</code>, <code>qs.exists()</code>, <code>qs.count()</code>, <code>qs.aggregate()</code>.</li>
+</ul>
+
+<p>Why does the delay matter? Because it is what makes composition cheap. A view can start with a base queryset and add a filter only when a search box has text, without knowing or caring what came before:</p>
+
+<div class="code" data-file="pattern" data-lang="python">
+<pre><code class="language-python">courses = Course.objects.filter(is_published=True)
+
+if query:
+    courses = courses.filter(title__icontains=query)
+
+if department_code:
+    courses = courses.filter(department__code__iexact=department_code)
+
+# still no SQL has run
+</code></pre>
+</div>
+
+<p>Four chained filters produce one <code>WHERE</code> clause, not four queries. That property is the whole reason the ORM is pleasant to use in views, and it is also the reason a queryset built inside a loop can surprise you.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The result cache, and why <code>if qs:</code> is a bug</p>
+  <p>When a QuerySet is evaluated, it stores the rows in an internal cache. Evaluating <em>the same object</em> again returns the cache and runs nothing. But every <code>filter()</code>, <code>order_by()</code> or <code>exclude()</code> returns a <em>new</em> QuerySet with an empty cache, so filtering an already-evaluated queryset costs another round trip. Two rules follow. First, <code>if queryset:</code> loads every row to answer a yes/no question — <code>if queryset.exists():</code> runs a single <code>SELECT 1 ... LIMIT 1</code>. Second, passing a queryset to a template and also iterating it in the view is fine (the cache is reused) but filtering it again is not. Interviewers ask about this because it separates "I memorised <code>select_related</code>" from "I know when Django talks to the database".</p>
+</div>
+
+<h2>The lookup language</h2>
+
+<p>Every filter is a keyword argument of the form <code>field__lookup=value</code>. The double underscore is the traversal operator: <code>department__code</code> means "follow the foreign key to Department, then read code", and Django compiles it to a <code>JOIN</code>.</p>
+
+<table>
+  <thead>
+    <tr><th>Lookup</th><th>SQL</th><th>Example</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>exact</code> (default)</td><td><code>=</code></td><td><code>code="CS101"</code></td></tr>
+    <tr><td><code>iexact</code></td><td><code>UPPER(...) = UPPER(...)</code></td><td><code>code__iexact="cs101"</code></td></tr>
+    <tr><td><code>contains</code> / <code>icontains</code></td><td><code>LIKE '%x%'</code></td><td><code>title__icontains="data"</code></td></tr>
+    <tr><td><code>startswith</code></td><td><code>LIKE 'x%'</code> (index-friendly)</td><td><code>title__startswith="Intro"</code></td></tr>
+    <tr><td><code>in</code></td><td><code>IN (...)</code></td><td><code>credits__in=[3, 4]</code></td></tr>
+    <tr><td><code>gt</code>, <code>gte</code>, <code>lt</code>, <code>lte</code></td><td>comparison</td><td><code>capacity__gte=40</code></td></tr>
+    <tr><td><code>range</code></td><td><code>BETWEEN</code></td><td><code>credits__range=(3, 4)</code></td></tr>
+    <tr><td><code>isnull</code></td><td><code>IS NULL</code></td><td><code>description__isnull=True</code></td></tr>
+    <tr><td><code>year</code>, <code>month</code>, <code>day</code></td><td>date extraction</td><td><code>term__starts_on__year=2027</code></td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; Course.objects.filter(credits__gte=3, capacity__lt=45).values_list("code", "credits")
+&lt;QuerySet [('CS340', 3), ('CS350', 3)]&gt;
+&gt;&gt;&gt; Course.objects.filter(department__code="CS").count()
+4
+&gt;&gt;&gt; Course.objects.filter(title__startswith="Data")
+&lt;QuerySet [&lt;Course: CS231 · Data Structures&gt;]&gt;
+</code></pre>
+</div>
+
+<p>One detail that matters for Chapter 13: <code>contains</code> and <code>icontains</code> compile to a leading-wildcard <code>LIKE</code>, and no ordinary B-tree index can serve a leading wildcard. On a table of 200,000 courses, that query reads every row. PostgreSQL solutions exist — a trigram index or a full-text search column — and Chapter 13 measures when they are worth the complexity. For now, know that your search is a scan and that it is correct.</p>
+
+<h2><code>Q</code> for logic, <code>F</code> for columns</h2>
+
+<p>Keyword arguments are combined with <code>AND</code>. When you need <code>OR</code> or <code>NOT</code>, wrap conditions in <code>Q</code> objects:</p>
+
+<div class="code" data-file="catalog/views.py (excerpt)" data-lang="python">
+<pre><code class="language-python">from django.db.models import Q
+
+courses = Course.objects.filter(
+    Q(title__icontains=query)
+    | Q(code__icontains=query)
+    | Q(description__icontains=query)
+)
+</code></pre>
+</div>
+
+<p><code>Q</code> objects compose with <code>|</code> (OR), <code>&amp;</code> (AND) and <code>~</code> (NOT), and you can build one up in a loop before applying it:</p>
+
+<div class="code" data-file="dynamic filter" data-lang="python">
+<pre><code class="language-python">import operator
+from functools import reduce
+
+from django.db.models import Q
+
+terms = ["data", "web", "database"]
+condition = reduce(operator.or_, [Q(title__icontains=t) for t in terms])
+courses = Course.objects.filter(condition)
+</code></pre>
+</div>
+
+<p><code>F</code> is different: it refers to a column rather than a Python value. That makes an update atomic in the database instead of read-modify-write in Python:</p>
+
+<div class="code" data-file="atomic update" data-lang="python">
+<pre><code class="language-python">from django.db.models import F
+
+# Every CS course gains five seats.
+Course.objects.filter(department__code="CS").update(capacity=F("capacity") + 5)
+</code></pre>
+</div>
+
+<p>The equivalent Python loop — fetch, add five, save each — has a race: two requests can read the same value and one increment disappears. <code>F</code> sends <code>UPDATE ... SET capacity = capacity + 5</code>, so the database does the arithmetic. You will meet the same idea in <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a>, where capacity limits have to be enforced under concurrency.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will hit within the hour</p>
+  <p><code>ValueError: Cannot query "CS": Must be "Department" instance.</code> You wrote <code>Course.objects.filter(department="CS")</code>. A foreign key filter expects a model instance, not a string; to filter by a column on the related table, traverse it: <code>filter(department__code="CS")</code>. If you genuinely have the object, pass it: <code>filter(department=department_obj)</code>. The same rule applies to <code>create()</code> and <code>get_or_create()</code>: pass the object, not its primary key, unless you use the <code>department_id</code> form.</p>
+</div>
+
+<h2>Fetch only what you need</h2>
+
+<p>Every column you select is bytes over the wire and a Python attribute to construct. Two tools reduce that cost, and one of them is a trap.</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; Course.objects.values_list("code", flat=True)
+&lt;QuerySet ['CS101', 'CS231', 'CS340', 'CS350', 'MATH201', 'MATH310']&gt;
+&gt;&gt;&gt; Course.objects.values("code", "title")[:2]
+&lt;QuerySet [{'code': 'CS101', 'title': 'Introduction to Programming'}, ...]&gt;
+&gt;&gt;&gt; Course.objects.only("code", "title").first().credits      # extra query
+4
+&gt;&gt;&gt; Course.objects.defer("description").first().description   # extra query
+'Introduction to Programming for the Spring 2027 term.'
+</code></pre>
+</div>
+
+<p><code>values()</code> returns dictionaries and <code>values_list()</code> returns tuples; neither instantiates a model, which makes them right for building JSON, populating a dropdown, or a fast existence check. <code>only()</code> and <code>defer()</code> are lazy column loading: access a deferred field and Django issues another query. That is why I rarely use them in views — a template that touches every field turns one query into six — and reserve them for batch jobs where I control every access.</p>
+
+<p>Slicing is the other half of the story. An unevaluated queryset sliced with a positive start and stop becomes <code>LIMIT</code> and <code>OFFSET</code>:</p>
+
+<div class="code" data-file="pagination preview" data-lang="python">
+<pre><code class="language-python">page = Course.objects.order_by("code")[12:24]   # LIMIT 12 OFFSET 12
+</code></pre>
+</div>
+
+<p>That is the mechanism Django's <code>Paginator</code> uses, and <a href="#/c/08-urls-views-and-class-based-views">Chapter 8</a> wires it to a page number. Offset pagination degrades on very large tables because the database still walks the skipped rows; keyset pagination — <code>filter(code__gt=last_code)[:12]</code> — is the fix, at the cost of not being able to jump to page 57.</p>
+
+<h2>The N+1 problem, measured</h2>
+
+<p>This is the single most common performance bug in Django code, and it is invisible in development because your seed data has six rows. Suppose the course list template renders <code>{{ course.department.code }}</code> for each card. The view runs:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from django.db import connection, reset_queries
+&gt;&gt;&gt; from catalog.models import Course
+&gt;&gt;&gt; reset_queries()
+&gt;&gt;&gt; courses = list(Course.objects.all()[:6])
+&gt;&gt;&gt; for course in courses:
+...     _ = course.department.code
+...
+&gt;&gt;&gt; len(connection.queries)
+7
+</code></pre>
+</div>
+
+<p>One query for the courses, six for the departments. Add a term to the template and it becomes thirteen. This is the <strong>N+1 problem</strong>: one query to get N rows, then one more per row for each relationship you touch. The database is not slow; you are simply asking it 200 small questions instead of one larger one.</p>
+
+<figure class="figure">
+<pre class="diagram">  without select_related                 with select_related
+  ──────────────────────                 ────────────────────
+  1  SELECT ... FROM course              1  SELECT ... FROM course
+  2  SELECT ... FROM department WHERE id=1   INNER JOIN department
+  3  SELECT ... FROM department WHERE id=1   INNER JOIN term
+  ...                                       ORDER BY ...
+  7  SELECT ... FROM department WHERE id=2
+                                         total: 1 query
+  total: 1 + N queries</pre>
+  <figcaption><b>Figure 1.</b> The list page on the left issues one query per row per relationship. The join on the right returns the same objects with the related rows already attached, so attribute access costs nothing.</figcaption>
+</figure>
+
+<p><code>select_related</code> performs a SQL join and is available for forward foreign keys and one-to-one relations. It is the right tool when you know you need the related object and the relation is "one":</p>
+
+<div class="code" data-file="catalog/views.py (excerpt)" data-lang="python">
+<pre><code class="language-python">courses = (
+    Course.objects.filter(is_published=True)
+    .select_related("department", "term")
+    .order_by("department__code", "code")
+)
+</code></pre>
+</div>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; reset_queries()
+&gt;&gt;&gt; courses = list(Course.objects.select_related("department", "term")[:6])
+&gt;&gt;&gt; for course in courses:
+...     _ = course.department.code, course.term.name
+...
+&gt;&gt;&gt; len(connection.queries)
+1
+</code></pre>
+</div>
+
+<p><code>prefetch_related</code> solves the other shape: reverse foreign keys and many-to-many relations, where a join would duplicate the parent row. It runs a second query for the related table and joins the results in Python. Department to courses is the example in this schema:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from django.db.models import Prefetch
+&gt;&gt;&gt; departments = Department.objects.prefetch_related("courses")
+&gt;&gt;&gt; for department in departments:
+...     _ = [c.code for c in department.courses.all()]
+...
+# 2 queries total: one for departments, one for their courses
+</code></pre>
+</div>
+
+<p>When the prefetched set needs its own filter or ordering, pass a <code>Prefetch</code> object. <code>to_attr</code> stores the result on an attribute of your choosing, which keeps the template honest about what is loaded:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; departments = Department.objects.prefetch_related(
+...     Prefetch(
+...         "courses",
+...         queryset=Course.objects.filter(is_published=True).select_related("term"),
+...         to_attr="published_courses",
+...     )
+... )
+&gt;&gt;&gt; departments.first().published_courses
+[&lt;Course: CS101 · Introduction to Programming&gt;, ...]
+</code></pre>
+</div>
+
+<p>Here is the rule I use in review: <strong>if a template touches a relationship inside a loop, the view must name that relationship in <code>select_related</code> or <code>prefetch_related</code>.</strong> Anything else is an N+1 waiting for production data volumes.</p>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Measure it once, keep the measurement forever</p>
+  <p><code>assertNumQueries</code> turns a performance intention into a test. It takes four lines, and it fails the moment a colleague adds a lazy relationship access to the template. Chapter 10 builds a full suite around this idea; here is the smallest useful version, which you will add to <code>catalog/tests.py</code> at the end of the chapter.</p>
+</div>
+
+<h2>Aggregation: <code>aggregate</code> versus <code>annotate</code></h2>
+
+<p><code>aggregate()</code> collapses the whole queryset to one dictionary. <code>annotate()</code> attaches an aggregate to each row and groups by the row's columns. The names are close; the SQL is not.</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from django.db.models import Avg, Count, Sum
+&gt;&gt;&gt; Course.objects.filter(is_published=True).aggregate(
+...     total=Count("id"), seats=Sum("capacity"), average_credits=Avg("credits")
+... )
+{'total': 6, 'seats': 275, 'average_credits': 3.3333333333333335}
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/views.py (excerpt)" data-lang="python">
+<pre><code class="language-python">from django.db.models import Count, Q
+
+departments = (
+    Department.objects.annotate(
+        published_courses=Count("courses", filter=Q(courses__is_published=True))
+    )
+    .filter(published_courses__gt=0)
+    .order_by("code")
+)
+</code></pre>
+</div>
+
+<p>The first version returns one row. The second returns one row per department, each with a <code>published_courses</code> attribute computed by the database. The <code>filter=</code> argument compiles to a <code>FILTER (WHERE ...)</code> clause on the aggregate, so departments with zero published courses still appear in the SQL result and are removed by the HAVING clause — one query, no Python loop.</p>
+
+<table>
+  <thead>
+    <tr><th></th><th><code>aggregate()</code></th><th><code>annotate()</code></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Returns</td><td>A dict</td><td>A QuerySet of model instances with extra attributes</td></tr>
+    <tr><td>SQL shape</td><td><code>SELECT COUNT(*), SUM(...)</code></td><td><code>SELECT ..., COUNT(...) ... GROUP BY ...</code></td></tr>
+    <tr><td>Use when</td><td>You need one number for a header or a report</td><td>You need a number per row, for a list or a sort key</td></tr>
+    <tr><td>Typical bug</td><td>None, but it always evaluates</td><td>Chaining two aggregates over different relations, which multiplies rows</td></tr>
+  </tbody>
+</table>
+
+<p>That last row is worth remembering. Two <code>Count</code> aggregates over two different many-to-many relations produce a cartesian product inside the <code>GROUP BY</code>, so each count is inflated. The fix is <code>distinct=True</code> on the counts, or two separate queries. You cannot hit it in this schema yet; you will in Chapter 6, when enrolments appear.</p>
+
+<h2>Writes that skip the ORM's conveniences, on purpose</h2>
+
+<p><code>save()</code> is not the only way to write. Three methods matter, and each has a sharp edge:</p>
+
+<div class="code" data-file="bulk write patterns" data-lang="python">
+<pre><code class="language-python">from catalog.models import Course
+
+# One UPDATE statement, no save(), no signals, no auto_now fields.
+affected = Course.objects.filter(term__code="2027SP").update(is_published=True)
+
+# One INSERT for many rows. Returns the objects; primary keys are set on
+# backends that support RETURNING (SQLite 3.35+, PostgreSQL).
+Course.objects.bulk_create(
+    [
+        Course(term=term, department=cs, code="CS410", title="Compilers"),
+        Course(term=term, department=cs, code="CS420", title="Distributed Systems"),
+    ]
+)
+</code></pre>
+</div>
+
+<p><code>update()</code> bypasses <code>Model.save()</code>, so <code>pre_save</code>/<code>post_save</code> signals do not fire, model methods do not run, and <code>auto_now</code> fields are not touched. If anything downstream depends on those, use <code>save(update_fields=[...])</code> per instance instead. <code>bulk_create</code> has the same trade-off at insert time, and it does not call <code>full_clean()</code> either.</p>
+
+<p>The read-side equivalent is choosing between <code>exists()</code>, <code>count()</code> and <code>len()</code>:</p>
+
+<div class="code" data-file="guard clause" data-lang="python">
+<pre><code class="language-python">if not Course.objects.filter(term__code="2027SP", is_published=True).exists():
+    # one cheap query, no rows transferred
+    ...
+</code></pre>
+</div>
+
+<h2>Transactions, and the one case that needs a lock</h2>
+
+<p>A <strong>transaction</strong> groups statements so that either all of them commit or none does. Django runs in autocommit mode by default, so each query is its own transaction until you say otherwise:</p>
+
+<div class="code" data-file="publish a term" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+
+with transaction.atomic():
+    term = Term.objects.select_for_update().get(code="2027SP")
+    published = term.courses.filter(is_published=False).update(is_published=True)
+</code></pre>
+</div>
+
+<p>If the block raises, everything inside rolls back. <code>select_for_update()</code> adds <code>SELECT ... FOR UPDATE</code>, which locks the selected row until the transaction ends, so two concurrent requests cannot both read the same stale state and act on it. Two facts to keep straight: the lock is only meaningful inside a transaction (otherwise it is released immediately), and on SQLite the clause is accepted but has no effect, because SQLite serialises writers at the database level anyway. The code is still correct on both; the guarantee differs. Chapter 6 uses this pattern for the capacity check, where it is load-bearing.</p>
+
+<h2>Reading the SQL you produced</h2>
+
+<p>Two commands answer "what did I actually ask the database for". The first prints the query without running it:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; qs = Course.objects.filter(department__code="CS", credits__gte=3).order_by("code")
+&gt;&gt;&gt; print(qs.query)
+SELECT "catalog_course"."id", "catalog_course"."term_id", ...
+FROM "catalog_course"
+INNER JOIN "catalog_department" ON (...)
+WHERE ("catalog_department"."code" = CS AND "catalog_course"."credits" &gt;= 3)
+ORDER BY "catalog_course"."code" ASC
+</code></pre>
+</div>
+
+<p>The second asks the database how it plans to execute the query:</p>
+
+<div class="code" data-file="shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; print(Course.objects.filter(title__icontains="data").explain())
+</code></pre>
+</div>
+
+<p>On SQLite the plan for that filter says <code>SCAN catalog_course</code> — a full table scan, because a leading-wildcard <code>LIKE</code> cannot use an index. Compare <code>filter(code__startswith="CS")</code>, which can use an index on <code>code</code> if one exists. You do not need to become a query-planner expert this week; you need the habit of looking at the plan before you add an index, and the vocabulary to say "this is a scan because the predicate is not sargable" in a design review.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Write the queryset that returns the three CS courses with the most seats, including their department and term in the same query, and state how many queries it runs when rendered in a template that prints <code>course.department.name</code> and <code>course.term.name</code>.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Filter on the traversed relation, order by the local column, slice for the limit, and name both relationships in <code>select_related</code>. The slice becomes <code>LIMIT 3</code>, so the whole render is one query.</p>
+    <div class="code" data-file="catalog/views.py (excerpt)" data-lang="python">
+<pre><code class="language-python">courses = (
+    Course.objects.filter(department__code="CS", is_published=True)
+    .select_related("department", "term")
+    .order_by("-capacity")[:3]
+)
+</code></pre>
+    </div>
+    <p>If you instead wrote <code>sorted(Course.objects.all(), key=lambda c: c.capacity)</code>, you would load every row into Python, lose the ability to use an index, and still pay for the relationships. Sorting belongs in the database whenever it can be expressed there.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="05">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> Which of these does <em>not</em> execute a query?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>len(Course.objects.all())</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>Course.objects.filter(credits=4)</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>Course.objects.all().count()</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>list(Course.objects.all()[:5])</code></button>
+    </div>
+    <p class="quiz__explain">Building a queryset only assembles state; SQL is emitted on evaluation. <code>len()</code> loads every row, <code>count()</code> runs an aggregate, and <code>list()</code> over a slice runs a <code>LIMIT 5</code> query — all three hit the database.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> A template loops over departments and prints every course in each one. Which call prevents the N+1 problem?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>select_related("courses")</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>only("courses")</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>annotate("courses")</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>prefetch_related("courses")</code></button>
+    </div>
+    <p class="quiz__explain">Department to courses is a reverse foreign key, so a join would duplicate department rows; <code>prefetch_related</code> runs a second query and stitches the results in Python. <code>select_related</code> only accepts forward foreign keys and one-to-one relations, and raises <code>FieldError</code> for reverse ones.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> You need the average credit count of all published courses, displayed once above the list. Which do you use?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>aggregate(average_credits=Avg("credits"))</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>annotate(average_credits=Avg("credits"))</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>values_list("credits", flat=True)</code> then <code>sum() / len()</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>Course.objects.filter(...).first().credits</code></button>
+    </div>
+    <p class="quiz__explain"><code>aggregate()</code> collapses the queryset to a single dictionary, which is exactly the shape of a page-level statistic. <code>annotate()</code> would attach an average to every row, grouping by each course's columns. The Python version transfers every row to compute a number the database can compute for you.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> <code>Course.objects.filter(is_published=False).update(is_published=True)</code> runs. What does <em>not</em> happen?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">An <code>UPDATE</code> statement is sent to the database</button>
+      <button type="button" class="quiz__opt" data-opt="b">The method returns the number of affected rows</button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>Model.save()</code> runs for each row, firing <code>post_save</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">All matching rows are changed in one statement</button>
+    </div>
+    <p class="quiz__explain"><code>update()</code> is a queryset-level operation: one SQL statement, no model instances constructed, no <code>save()</code>, no signals, no <code>auto_now</code>. That is why it is fast, and why it is the wrong tool when a signal or an overridden <code>save()</code> carries required behaviour.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>In the shell, print the codes of all published courses whose title contains "data", as a plain Python list, using one query and no model instances. Then print the same list ordered by capacity, descending, and check with <code>len(connection.queries)</code> that you used one query rather than one per result.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Add a <code>?max_credits=</code> filter to the course list view. It must accept an integer, ignore non-numeric values without raising, and combine with the existing search and department filters. Then add an ordering parameter that accepts only a whitelist of values (<code>code</code>, <code>-credits</code>, <code>title</code>) — never pass user input to <code>order_by()</code> directly, because it can reference relations and leak column names. Verify each combination in the browser and note the query count for a full page.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Write a short performance note in <code>docs/query-budget.md</code> that states a budget for the catalogue page: how many queries it may run, why each one exists, and what would break the budget. Include the output of <code>.explain()</code> for your search query and one paragraph on what you would change at 100,000 courses — a trigram index, full-text search, or a separate search service. Argue for one and name its cost. This is the document you would paste into a pull request.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.5</h2>
+  <p class="build__tag">campus_hub → catalog/views.py, campus_hub/urls.py, templates/catalog/course_list.html, course_detail.html, _course_card.html, catalog/tests.py</p>
+
+  <p>Version 0.5 turns a static list into a searchable catalogue with a detail page and a stats bar. The budget for the list page is <strong>four queries</strong> — courses, stats, departments, terms — no matter how many courses exist. The detail page is <strong>two</strong>. You will assert both.</p>
+
+  <p><strong>1. Replace the views.</strong> The list view accepts <code>q</code>, <code>department</code> and <code>term</code> query parameters; the detail view 404s on unpublished courses instead of leaking them.</p>
+
+  <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.db.models import Avg, Count, Q, Sum
+from django.shortcuts import get_object_or_404, render
+
+from .models import Course, Department, Term
+
+
+def course_list(request):
+    courses = (
+        Course.objects.filter(is_published=True)
+        .select_related("department", "term")
+    )
+
+    query = request.GET.get("q", "").strip()
+    department_code = request.GET.get("department", "").strip()
+    term_code = request.GET.get("term", "").strip()
+
+    if query:
+        courses = courses.filter(
+            Q(title__icontains=query)
+            | Q(code__icontains=query)
+            | Q(description__icontains=query)
+        )
+    if department_code:
+        courses = courses.filter(department__code__iexact=department_code)
+    if term_code:
+        courses = courses.filter(term__code__iexact=term_code)
+
+    stats = Course.objects.filter(is_published=True).aggregate(
+        total=Count("id"),
+        seats=Sum("capacity"),
+        average_credits=Avg("credits"),
+    )
+
+    departments = (
+        Department.objects.annotate(
+            published_courses=Count("courses", filter=Q(courses__is_published=True))
+        )
+        .filter(published_courses__gt=0)
+        .order_by("code")
+    )
+
+    context = {
+        "courses": courses,
+        "stats": stats,
+        "departments": departments,
+        "terms": Term.objects.order_by("-starts_on"),
+        "query": query,
+        "selected_department": department_code,
+        "selected_term": term_code,
+    }
+    return render(request, "catalog/course_list.html", context)
+
+
+def course_detail(request, pk):
+    course = get_object_or_404(
+        Course.objects.select_related("department", "term"),
+        pk=pk,
+        is_published=True,
+    )
+    related = (
+        Course.objects.filter(department=course.department, is_published=True)
+        .exclude(pk=course.pk)
+        .select_related("term")
+        .order_by("code")[:3]
+    )
+    return render(
+        request,
+        "catalog/course_detail.html",
+        {"course": course, "related": related},
+    )
+</code></pre>
+  </div>
+
+  <p><strong>2. Add the detail route.</strong></p>
+
+  <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import path
+
+from catalog import views as catalog_views
+
+from . import views
+
+urlpatterns = [
+    path("", catalog_views.course_list, name="course_list"),
+    path("courses/&lt;int:pk&gt;/", catalog_views.course_detail, name="course_detail"),
+    path("health/", views.health, name="health"),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+  </div>
+
+  <p><strong>3. Extract the card.</strong> One card template used by both pages keeps the markup honest.</p>
+
+  <div class="code" data-file="templates/catalog/_course_card.html" data-lang="html">
+<pre><code class="language-html">&lt;li class="course-card"&gt;
+  &lt;p class="course-card__code"&gt;{{ course.department.code }} {{ course.code }}&lt;/p&gt;
+  &lt;h2&gt;&lt;a href="{% url 'course_detail' course.pk %}"&gt;{{ course.title }}&lt;/a&gt;&lt;/h2&gt;
+  &lt;p&gt;{{ course.description|truncatewords:18 }}&lt;/p&gt;
+  &lt;p class="course-card__meta"&gt;
+    {{ course.credits }} credits · {{ course.capacity }} seats · {{ course.term.name }}
+  &lt;/p&gt;
+&lt;/li&gt;
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/catalog/course_list.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+
+{% block title %}Courses · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Catalogue&lt;/h1&gt;
+
+&lt;ul class="course-stats"&gt;
+  &lt;li&gt;&lt;strong&gt;{{ stats.total|default:0 }}&lt;/strong&gt; published courses&lt;/li&gt;
+  &lt;li&gt;&lt;strong&gt;{{ stats.seats|default:0 }}&lt;/strong&gt; seats&lt;/li&gt;
+  &lt;li&gt;&lt;strong&gt;{{ stats.average_credits|floatformat:1|default:"0.0" }}&lt;/strong&gt;
+      average credits&lt;/li&gt;
+&lt;/ul&gt;
+
+&lt;form method="get" class="filters"&gt;
+  &lt;label for="q"&gt;Search&lt;/label&gt;
+  &lt;input id="q" type="search" name="q" value="{{ query }}"
+         placeholder="title, code or description"&gt;
+
+  &lt;label for="department"&gt;Department&lt;/label&gt;
+  &lt;select id="department" name="department"&gt;
+    &lt;option value=""&gt;All&lt;/option&gt;
+    {% for dept in departments %}
+      &lt;option value="{{ dept.code }}"
+        {% if dept.code == selected_department %}selected{% endif %}&gt;
+        {{ dept.code }} ({{ dept.published_courses }})
+      &lt;/option&gt;
+    {% endfor %}
+  &lt;/select&gt;
+
+  &lt;label for="term"&gt;Term&lt;/label&gt;
+  &lt;select id="term" name="term"&gt;
+    &lt;option value=""&gt;All&lt;/option&gt;
+    {% for t in terms %}
+      &lt;option value="{{ t.code }}"
+        {% if t.code == selected_term %}selected{% endif %}&gt;{{ t.name }}&lt;/option&gt;
+    {% endfor %}
+  &lt;/select&gt;
+
+  &lt;button type="submit"&gt;Filter&lt;/button&gt;
+  &lt;a href="{% url 'course_list' %}"&gt;Reset&lt;/a&gt;
+&lt;/form&gt;
+
+&lt;p class="muted"&gt;{{ courses|length }} course{{ courses|length|pluralize }} found&lt;/p&gt;
+
+&lt;ul class="course-grid"&gt;
+  {% for course in courses %}
+    {% include "catalog/_course_card.html" %}
+  {% empty %}
+    &lt;li&gt;Nothing matches that search. &lt;a href="{% url 'course_list' %}"&gt;Clear filters&lt;/a&gt;.&lt;/li&gt;
+  {% endfor %}
+&lt;/ul&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/catalog/course_detail.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+
+{% block title %}{{ course.code }} · CampusHub{% endblock %}
+
+{% block content %}
+&lt;p class="eyebrow"&gt;{{ course.department.code }} · {{ course.term.name }}&lt;/p&gt;
+&lt;h1&gt;{{ course.code }} — {{ course.title }}&lt;/h1&gt;
+
+&lt;ul class="course-stats"&gt;
+  &lt;li&gt;&lt;strong&gt;{{ course.credits }}&lt;/strong&gt; credits&lt;/li&gt;
+  &lt;li&gt;&lt;strong&gt;{{ course.capacity }}&lt;/strong&gt; seats&lt;/li&gt;
+  &lt;li&gt;&lt;strong&gt;{{ course.department.name }}&lt;/strong&gt; department&lt;/li&gt;
+&lt;/ul&gt;
+
+{{ course.description|linebreaks }}
+
+&lt;p&gt;&lt;a href="{% url 'course_list' %}"&gt;← Back to the catalogue&lt;/a&gt;&lt;/p&gt;
+
+{% if related %}
+  &lt;h2&gt;Other {{ course.department.code }} courses&lt;/h2&gt;
+  &lt;ul class="course-grid"&gt;
+    {% for course in related %}
+      {% include "catalog/_course_card.html" %}
+    {% endfor %}
+  &lt;/ul&gt;
+{% endif %}
+{% endblock %}
+</code></pre>
+  </div>
+
+  <p><strong>4. Assert the budget.</strong> Append to <code>catalog/tests.py</code>. Chapter 10 turns this into a proper suite; the point today is that the number lives in version control.</p>
+
+  <div class="code" data-file="catalog/tests.py" data-lang="python">
+<pre><code class="language-python">from django.core.management import call_command
+from django.test import TestCase
+
+from catalog.models import Course
+
+
+class CourseListQueryBudgetTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        call_command("seed_catalog", verbosity=0)
+
+    def test_select_related_keeps_the_list_to_one_query(self):
+        with self.assertNumQueries(1):
+            courses = list(Course.objects.select_related("department", "term"))
+            for course in courses:
+                course.department.code
+                course.term.name
+
+    def test_without_select_related_costs_one_query_per_row(self):
+        courses = list(Course.objects.all())
+        with self.assertNumQueries(len(courses)):
+            for course in courses:
+                course.department.code
+</code></pre>
+  </div>
+
+  <p><strong>5. Verify.</strong></p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py test catalog -v 2
+# Ran 2 tests ... OK
+
+python manage.py runserver
+# open http://127.0.0.1:8000/?q=data&amp;department=CS
+
+curl -s "http://127.0.0.1:8000/?q=data" | grep -c "course-card"
+# 1
+
+curl -s -o /dev/null -w "%{http_code}\n" "http://127.0.0.1:8000/courses/1/"
+# 200
+
+git add -A
+git commit -m "ch05: searchable catalogue with filters, detail page and query budget tests"
+</code></pre>
+  </div>
+
+  <p>Check the empty state by searching for <code>zzz</code>: the page must still render, with the message and the reset link. That is the case nobody tests by hand and every user eventually sees.</p>
+
+  <div class="callout callout--warn">
+    <p class="callout__title">Your search is a table scan, and that is fine for now</p>
+    <p><code>title__icontains</code> becomes <code>LIKE '%data%'</code>, which cannot use an ordinary index. At six rows this is irrelevant. At 100,000 it is the slowest page in the product. Chapter 13 measures it, adds the indexes that <em>can</em> help, and discusses full-text search. Do not add an index to <code>title</code> expecting the search to speed up; it will not, and knowing why is the point.</p>
+  </div>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/queries/">Django docs — Making queries</a> — the canonical reference for lookups, <code>F</code>, <code>Q</code> and caching of querysets.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/querysets/">Django docs — QuerySet API reference</a> — every method, with the SQL it produces; read the <code>select_related</code> and <code>prefetch_related</code> entries side by side.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/aggregation/">Django docs — Aggregation</a> — the <code>annotate</code>/<code>aggregate</code> distinction with worked examples.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/transactions/">Django docs — Database transactions</a> — <code>atomic</code>, savepoints, and <code>on_commit</code>, which Chapter 15 depends on.</li>
+    <li><a href="https://www.sqlite.org/optoverview.html">SQLite — Query planner</a> — short, and the reason a leading-wildcard <code>LIKE</code> scans.</li>
+    <li><a href="https://use-the-index-luke.com/">Use The Index, Luke</a> — the best free resource on why indexes work and when they do not; read the introductory chapters before Chapter 13.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="05-querysets-in-depth">Mark chapter complete</button>
+</footer>

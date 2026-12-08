@@ -1,0 +1,552 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 1 · Foundations <span class="dot"></span> <span>Week 1</span></p>
+  <h1>The web before frameworks</h1>
+  <p class="lede">Django is not magic, and it is not a language. It is about forty thousand lines of Python that turn a socket into a request object and back again. This chapter builds that transformation by hand, twice, so that every abstraction you meet afterwards has a visible seam.</p>
+  <ul class="meta-row">
+    <li>Chapter 01</li>
+    <li>Beginner</li>
+    <li>90 minutes</li>
+    <li>CampusHub v0.1</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Trace a single page load through DNS, TCP, TLS and HTTP, and name what happens at each layer.</li>
+    <li>Write a working HTTP server with Python's <code>socket</code> module and explain every byte it sends.</li>
+    <li>Explain the WSGI contract — <code>environ</code>, <code>start_response</code>, and the response iterable — and implement a conforming application.</li>
+    <li>Map each chore a web framework performs onto the specific Django component that performs it.</li>
+    <li>Create a Django project, add your own URL and view, and explain what <code>runserver</code> is actually doing.</li>
+    <li>Read a Python traceback from a Django view and locate the failing line without guessing.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Lab 0 complete: Python 3.12+, a virtual environment, an editor and Git are working. Verify with <code>python --version</code> and <code>git --version</code>.</li>
+    <li>You can read a Python class and a function with type hints. You do not need any web experience.</li>
+    <li>Nothing to install yet — Chapter 1 installs Django at the end, on purpose, after you have seen what it replaces.</li>
+  </ul>
+</section>
+
+<h2>One page load, four protocols</h2>
+
+<p>When you type <code>http://127.0.0.1:8001/</code> and press Enter, a surprising amount happens before Python runs. The address is already an IP, so there is no DNS lookup. On a real domain there would be one: your resolver asks a root server, then a TLD server, then the authoritative server for the domain, and caches the answer for the number of seconds in its TTL. Then your operating system opens a <strong>TCP connection</strong> to port 8001 — a three-way handshake: SYN, SYN-ACK, ACK. On an <code>https://</code> URL there is a fourth step, a <strong>TLS handshake</strong>, which authenticates the server's certificate and negotiates a symmetric key. Only then does the first byte of application data move.</p>
+
+<p>That application data is <strong>HTTP</strong>: a text protocol with a rigid shape. A request is a method, a target, a version, then headers, then an optional body. A response is a status line, headers, then an optional body. That is the whole protocol. Everything else — cookies, caching, compression, authentication — is a convention layered on those headers.</p>
+
+<figure class="figure">
+<pre class="diagram">  your browser                          your Python process
+  ────────────                          ───────────────────
+  GET /courses/ HTTP/1.1      ──────▶   socket.recv(4096)
+  Host: 127.0.0.1:8001                  │  parse request line
+  Accept: text/html                     │  parse headers
+                                        │  decide what to do
+  HTTP/1.1 200 OK             ◀──────   │  build status + headers
+  Content-Type: text/html               │  encode body
+  Content-Length: 58                    ▼
+  <h1>CampusHub</h1>                    socket.sendall(...)</pre>
+  <figcaption><b>Figure 1.</b> The entire job of a web framework fits between <code>recv</code> and <code>sendall</code>. Everything else is decisions about what to put in the middle.</figcaption>
+</figure>
+
+<h2>HTTP is text, so build it with text</h2>
+
+<p>The fastest way to stop being intimidated by a web framework is to write the thing it replaces. Create a scratch directory outside CampusHub and put this in <code>server.py</code>. It is a complete HTTP/1.1 server: no dependencies, no framework, one request at a time.</p>
+
+<div class="code" data-file="server.py" data-lang="python">
+<pre><code class="language-python">import socket
+
+HOST, PORT = "127.0.0.1", 8001
+BODY = b"&lt;h1&gt;CampusHub&lt;/h1&gt;&lt;p&gt;Handmade, one socket at a time.&lt;/p&gt;"
+
+
+def build_response(body: bytes, status: str = "200 OK") -&gt; bytes:
+    head = (
+        f"HTTP/1.1 {status}\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    )
+    return head.encode("ascii") + body
+
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((HOST, PORT))
+    server.listen()
+    print(f"Serving on http://{HOST}:{PORT}")
+
+    while True:
+        conn, addr = server.accept()
+        with conn:
+            request = conn.recv(4096)
+            first_line = request.decode("latin-1").splitlines()[0]
+            print(f"{addr[0]} →  {first_line}")
+            conn.sendall(build_response(BODY))
+</code></pre>
+</div>
+
+<p>Run it, then open <code>http://127.0.0.1:8001/</code> in a browser. You will see the heading. The terminal prints the request line the browser sent. Look at the exact bytes of that response:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python server.py
+# Serving on http://127.0.0.1:8001
+
+# in a second terminal:
+curl -i http://127.0.0.1:8001/
+</code></pre>
+</div>
+
+<div class="code" data-file="curl response" data-lang="text">
+<pre><code class="language-text">HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Length: 58
+Connection: close
+
+&lt;h1&gt;CampusHub&lt;/h1&gt;&lt;p&gt;Handmade, one socket at a time.&lt;/p&gt;
+</code></pre>
+</div>
+
+<p>Four details in that response are load-bearing, and Django will handle all four for you.</p>
+
+<ul>
+  <li><strong>The status line</strong> (<code>200 OK</code>) is how the client knows what happened. Return <code>404 Not Found</code> and the browser shows its own error page; return <code>500 Internal Server Error</code> and monitoring pages someone at 3 a.m.</li>
+  <li><strong><code>Content-Type</code></strong> tells the client how to interpret the bytes. Send HTML as <code>text/plain</code> and the browser renders tags as visible text. Send it as <code>text/html</code> and it renders a document. The same bytes, two different programs.</li>
+  <li><strong><code>Content-Length</code></strong> is how the client knows the body is finished. Omit it without switching to chunked encoding and the client waits until the connection closes, which is slower and breaks keep-alive.</li>
+  <li><strong>The blank line</strong> — <code>\r\n\r\n</code> — separates headers from body. Yes, carriage return and line feed. Getting this wrong is the most common reason a hand-written server appears to "hang".</li>
+</ul>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p>If you forget <code>Connection: close</code> while also never closing the socket, or you write <code>\n\n</code> instead of <code>\r\n\r\n</code>, the browser spins forever with no error message. HTTP/1.1 defaults to <em>keep-alive</em>, so the client assumes more bytes are coming. When a hand-rolled server "does nothing", check the header terminator first, then the length, then the status line — in that order.</p>
+</div>
+
+<h2>Routing: the first real decision</h2>
+
+<p>Right now every path returns the same page. A real application maps <em>paths to behaviour</em>, and that mapping is called <strong>routing</strong>. Add it in ten lines and you have the core idea behind every URLconf you will ever write:</p>
+
+<div class="code" data-file="server.py (add routing)" data-lang="python">
+<pre><code class="language-python">def home() -&gt; tuple[str, bytes]:
+    return "200 OK", b"&lt;h1&gt;CampusHub&lt;/h1&gt;&lt;p&gt;Spring 2027 catalogue.&lt;/p&gt;"
+
+
+def about() -&gt; tuple[str, bytes]:
+    return "200 OK", b"&lt;h1&gt;About&lt;/h1&gt;&lt;p&gt;Built on a socket, for now.&lt;/p&gt;"
+
+
+ROUTES = {
+    "/": home,
+    "/about": about,
+}
+
+
+def dispatch(path: str) -&gt; tuple[str, bytes]:
+    handler = ROUTES.get(path.rstrip("/") or "/")
+    if handler is None:
+        return "404 Not Found", b"&lt;h1&gt;Not found&lt;/h1&gt;"
+    return handler()
+</code></pre>
+</div>
+
+<p>Then replace the hard-coded send with a dispatch on the request path:</p>
+
+<div class="code" data-file="server.py (inside the loop)" data-lang="python">
+<pre><code class="language-python">path = request.decode("latin-1").split(" ")[1]
+status, body = dispatch(path)
+conn.sendall(build_response(body, status))
+</code></pre>
+</div>
+
+<p>Notice what you now have: a table of paths, a function per path, a default for anything unknown. That is a <strong>URLconf</strong>. Django's version is declarative and supports typed path segments (`<code>&lt;int:pk&gt;</code>`), but the control flow is identical. When Chapter 2 introduces <code>urls.py</code>, you are not learning a new idea; you are reading a more capable version of <code>ROUTES</code>.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Make <code>/courses/CS101</code> return the course code it was asked for, parsed out of the path rather than hard-coded. Anything under <code>/courses/</code> with an unknown code returns 404.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Split the path on <code>/</code> and take the last segment. The important habit: parse, then look up, then choose the status code — never build HTML from an unchecked path segment without escaping it.</p>
+    <div class="code" data-file="server.py" data-lang="python">
+<pre><code class="language-python">COURSES = {"CS101": "Introduction to Programming", "CS231": "Data Structures"}
+
+
+def dispatch(path: str) -&gt; tuple[str, bytes]:
+    parts = [p for p in path.split("/") if p]
+    if parts == ["courses"]:
+        items = "".join(f"&lt;li&gt;{code}: {title}&lt;/li&gt;" for code, title in COURSES.items())
+        return "200 OK", f"&lt;ul&gt;{items}&lt;/ul&gt;".encode()
+    if len(parts) == 2 and parts[0] == "courses":
+        code = parts[1]
+        title = COURSES.get(code)
+        if title is None:
+            return "404 Not Found", b"&lt;h1&gt;No such course&lt;/h1&gt;"
+        return "200 OK", f"&lt;h1&gt;{code}&lt;/h1&gt;&lt;p&gt;{title}&lt;/p&gt;".encode()
+    return "404 Not Found", b"&lt;h1&gt;Not found&lt;/h1&gt;"
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<h2>WSGI: the contract that made Django portable</h2>
+
+<p>Your <code>server.py</code> has a problem that has nothing to do with HTTP. Routing, parsing, escaping and response building all live in the same loop, and the loop is welded to the socket. Swap in a different server — nginx, Gunicorn, a cloud runtime — and you rewrite everything.</p>
+
+<p>In 2003 the Python community solved this with a contract called <strong>WSGI</strong> (Web Server Gateway Interface, PEP 3333). It splits the world in two. A <em>server</em> speaks HTTP and owns the socket. An <em>application</em> is a Python callable that receives a request description and returns bytes. Neither knows how the other works.</p>
+
+<figure class="figure">
+<pre class="diagram">  ┌─────────┐   HTTP    ┌──────────────────┐  environ   ┌─────────────┐
+  │ browser │ ────────▶ │ WSGI server      │ ─────────▶ │ WSGI app    │
+  │         │ ◀──────── │ (Gunicorn, wsgiref)│ ◀───────── │ (Django)    │
+  └─────────┘  bytes    └──────────────────┘  iterable  └─────────────┘
+                              owns the socket          owns the decisions</pre>
+  <figcaption><b>Figure 2.</b> The contract is one callable. <code>environ</code> is a dict of request data; the app calls <code>start_response(status, headers)</code> and returns an iterable of byte strings.</figcaption>
+</figure>
+
+<div class="code" data-file="wsgi_app.py" data-lang="python">
+<pre><code class="language-python">from wsgiref.simple_server import make_server
+
+
+def app(environ, start_response):
+    path = environ["PATH_INFO"]
+    method = environ["REQUEST_METHOD"]
+
+    if path == "/" and method == "GET":
+        body = b"&lt;h1&gt;Hello from WSGI&lt;/h1&gt;"
+        status = "200 OK"
+    elif path == "/health":
+        body = b'{"status": "ok"}'
+        status = "200 OK"
+    else:
+        body = b"&lt;h1&gt;Not found&lt;/h1&gt;"
+        status = "404 Not Found"
+
+    headers = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+    ]
+    start_response(status, headers)
+    return [body]
+
+
+if __name__ == "__main__":
+    with make_server("127.0.0.1", 8002, app) as httpd:
+        print("Serving on http://127.0.0.1:8002")
+        httpd.serve_forever()
+</code></pre>
+</div>
+
+<p>Three things in that function are the whole contract:</p>
+
+<ol>
+  <li><strong><code>environ</code></strong> is a plain dict. <code>PATH_INFO</code> is the path, <code>REQUEST_METHOD</code> the verb, <code>wsgi.input</code> a file-like object holding the body, plus server variables and every HTTP header prefixed with <code>HTTP_</code>. Django's <code>HttpRequest</code> is a friendly wrapper around this dict.</li>
+  <li><strong><code>start_response(status, headers)</code></strong> must be called before the first byte of body is returned. Status is a string like <code>"404 Not Found"</code>, not an integer — a classic mistake that produces a confusing <code>AssertionError</code> inside the server.</li>
+  <li><strong>The return value</strong> is an iterable of <code>bytes</code>, not a string. Return <code>str</code> and you get <code>TypeError: sequence item 0: expected a bytes-like object, str found</code>. Return a list containing one big <code>bytes</code> object unless you are streaming.</li>
+</ol>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why this matters in an interview</p>
+  <p>"What is WSGI?" is a screening question because the answer reveals whether you understand where Django ends and the server begins. The precise answer: WSGI is a <em>synchronous</em> calling convention between a Python web server and a Python web application, specified by PEP 3333. It is why the same Django project runs under <code>runserver</code>, Gunicorn, uWSGI and mod_wsgi without code changes — and why a long-running view blocks its worker. ASGI is its asynchronous successor, and it is the reason Django can serve WebSockets and long-lived connections.</p>
+</div>
+
+<h2>What a framework is for</h2>
+
+<p>You have now written the mechanism. What you have not written is the product. A production application needs roughly a dozen chores done correctly every single time, and a framework is a set of settled answers to those chores. This table is the map for the rest of the course.</p>
+
+<table>
+  <thead>
+    <tr><th>Chore</th><th>What "doing it by hand" costs</th><th>Django component</th><th>Chapter</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Parse requests</td><td>Byte-level HTTP handling, multipart bodies, encodings</td><td><code>HttpRequest</code></td><td>2</td></tr>
+    <tr><td>Route URLs</td><td>A dict that cannot express types or names</td><td>URLconf, <code>path()</code></td><td>2, 8</td></tr>
+    <tr><td>Render HTML</td><td>String concatenation and XSS</td><td>Templates, autoescaping</td><td>3</td></tr>
+    <tr><td>Persist data</td><td>SQL strings, migrations, connection pooling</td><td>ORM &amp; migrations</td><td>4–6</td></tr>
+    <tr><td>Accept input</td><td>Manual validation and CSRF tokens</td><td>Forms</td><td>7</td></tr>
+    <tr><td>Identify users</td><td>Sessions, password hashing, reset flows</td><td><code>contrib.auth</code></td><td>9</td></tr>
+    <tr><td>Stay secure</td><td>Knowing all the ways it can break</td><td>Defaults + checklists</td><td>12</td></tr>
+    <tr><td>Ship it</td><td>Process management, static files, zero downtime</td><td>Gunicorn, Docker, CI</td><td>17–18</td></tr>
+  </tbody>
+</table>
+
+<p>Read that table again with the socket server in mind. Django is not adding capability you could not write yourself. It is adding <em>consistency</em>: one way to validate, one way to escape, one place to register a route, and a large body of security decisions already made by people who have seen the failure modes.</p>
+
+<h2>Install Django and meet the middleware onion</h2>
+
+<p>Now that you know what it replaces, install it. From your project directory:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install "Django~=5.2"
+
+python -m django --version         # expect 5.2.x
+</code></pre>
+</div>
+
+<p>Pinning <code>~=5.2</code> means "5.2 or any later 5.2.x patch". Django 5.2 is a long-term support release with security fixes through April 2028, which is why the course targets it rather than the newest feature release. Later, in Chapter 11, you will move this list into a <code>requirements.txt</code> and lock it properly.</p>
+
+<p>Every request Django handles passes through a stack of <strong>middleware</strong>: small classes that see the request on the way in and the response on the way out. Session handling, CSRF protection, authentication and security headers are all middleware. It is an onion, and the order in <code>MIDDLEWARE</code> is the order of the layers.</p>
+
+<figure class="figure">
+<pre class="diagram">request ─▶ SecurityMiddleware
+        ─▶ SessionMiddleware
+        ─▶ CommonMiddleware
+        ─▶ CsrfViewMiddleware
+        ─▶ AuthenticationMiddleware
+        ─▶ MessageMiddleware
+        ─▶ ┌──────────────────────────────┐
+           │ URL resolver → view → ORM    │
+           └──────────────────────────────┘
+        ◀─ response (reverse order, each may modify it)</pre>
+  <figcaption><b>Figure 3.</b> Middleware is why a view can assume <code>request.user</code> exists and why a POST without a CSRF token never reaches your code.</figcaption>
+</figure>
+
+<h2>CampusHub v0.1: your first Django response</h2>
+
+<p>Time to build. This is the first commit of the project that will grow for seventeen more chapters. Two files matter right now: the project package that holds configuration, and a view that returns a response.</p>
+
+<div class="codewalk">
+  <p class="codewalk__title">Guided walkthrough</p>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">1</span> Create the project in place</p>
+    <p>The trailing dot is not optional. Without it, <code>startproject</code> creates a second nested directory and your virtual environment ends up outside the project.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">mkdir campus-hub && cd campus-hub
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+python -m pip install "Django~=5.2"
+django-admin startproject campus_hub .
+python manage.py runserver
+</code></pre>
+    </div>
+    <p>Open <code>http://127.0.0.1:8000/</code>. You get Django's welcome page — proof that the WSGI application, the development server and the URL resolution all work. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.</p>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">2</span> Read what was generated</p>
+    <p>You now have this tree. Do not skip this; every later chapter refers to these paths.</p>
+    <div class="code" data-file="Project tree" data-lang="text">
+<pre><code class="language-text">campus-hub/
+├── .venv/                  # not committed
+├── manage.py               # CLI entry point for every command
+└── campus_hub/             # the project package (configuration)
+    ├── __init__.py
+    ├── settings.py         # one Python module, imported at startup
+    ├── urls.py             # the root routing table
+    ├── wsgi.py             # WSGI entry point for Gunicorn
+    └── asgi.py             # ASGI entry point for async servers
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">3</span> Write a view</p>
+    <p>A view is a function that takes a request and returns a response. Create <code>campus_hub/views.py</code>. It does not exist yet — Django does not generate one.</p>
+    <div class="code" data-file="campus_hub/views.py" data-lang="python">
+<pre><code class="language-python">from django.http import HttpRequest, HttpResponse, JsonResponse
+
+
+def home(request: HttpRequest) -&gt; HttpResponse:
+    return HttpResponse("&lt;h1&gt;CampusHub&lt;/h1&gt;&lt;p&gt;Spring 2027 catalogue.&lt;/p&gt;")
+
+
+def health(request: HttpRequest) -&gt; JsonResponse:
+    return JsonResponse({"status": "ok", "service": "campus-hub"})
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">4</span> Register the routes</p>
+    <p>Edit <code>campus_hub/urls.py</code>. Keep the admin line and add two paths. <code>path("", …)</code> matches the root exactly.</p>
+    <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("", views.home, name="home"),
+    path("health/", views.health, name="health"),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">5</span> Verify, then commit</p>
+    <p><code>curl</code> shows the status line and headers — the same four load-bearing details you built by hand in the first half of this chapter, now generated for you.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py runserver
+# in a second terminal:
+curl -i http://127.0.0.1:8000/health/
+# HTTP/1.1 200 OK
+# Content-Type: application/json
+# {"status": "ok", "service": "campus-hub"}
+
+printf '.venv/\n__pycache__/\n*.pyc\ndb.sqlite3\n.env\n' &gt; .gitignore
+git init
+git add -A
+git commit -m "ch01: Django project with home and health views"
+</code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">runserver is a development tool</p>
+  <p><code>runserver</code> is single-process (unless you pass <code>--noreload</code> tricks), serves static files itself, reloads on save, and prints tracebacks to the browser. It is deliberately not hardened. Chapter 17 replaces it with Gunicorn behind a container, and the difference is not cosmetic: <code>runserver</code> will fall over under any real concurrency.</p>
+</div>
+
+<h2>When it breaks: read the traceback</h2>
+
+<p>You will spend more time debugging than writing, so learn the shape of an error now. Suppose you typo the import in <code>urls.py</code> as <code>from . import view</code> and reload.</p>
+
+<div class="code" data-file="terminal" data-lang="text">
+<pre><code class="language-text">File "campus_hub/urls.py", line 4, in &lt;module&gt;
+    from . import view
+ImportError: cannot import name 'view' from 'campus_hub'
+</code></pre>
+</div>
+
+<p>Read tracebacks bottom-up. The last line is <em>what</em> went wrong; the frame above it is <em>where</em>; the frames above that tell you how execution got there. <code>ImportError: cannot import name</code> means Python found the package but not the attribute — a typo or a circular import, never a missing installation. A <code>ModuleNotFoundError</code> naming the package itself is an installation problem: the package is not in the active virtual environment.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error every beginner meets</p>
+  <p><code>django.core.exceptions.DisallowedHost: Invalid HTTP_HOST header</code>. You opened the site via a hostname that is not in <code>ALLOWED_HOSTS</code>. In development you can add <code>"127.0.0.1", "localhost"</code>; in production you list your real domain. Never "fix" it with <code>["*"]</code> — that turns off host-header validation and enables cache-poisoning attacks. Chapter 12 returns to this.</p>
+</div>
+
+<h2>Why <code>HttpResponse</code> and not just bytes</h2>
+
+<p>Your WSGI app returned bytes directly. Django returns an <code>HttpResponse</code> object, and the object exists so that middleware can inspect and modify it: add security headers, set cookies, gzip the body, log the status. It also carries a status code and headers as attributes instead of raw text, which makes <code>response.status_code</code> a thing you can test.</p>
+
+<div class="code" data-file="campus_hub/views.py (variant)" data-lang="python">
+<pre><code class="language-python">from django.http import HttpResponse
+
+
+def not_found(request):
+    response = HttpResponse("&lt;h1&gt;No such page&lt;/h1&gt;", status=404)
+    response["X-Course"] = "CS493"
+    return response
+</code></pre>
+</div>
+
+<p>Everything you learn from here on — templates, forms, the ORM, DRF — eventually produces one of these objects and hands it back to the WSGI server. The stack never changes shape. That is the point of learning it from the socket up.</p>
+
+<section class="quiz" data-quiz="01">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> Which header tells the browser how to interpret the response body?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Content-Length</button>
+      <button type="button" class="quiz__opt" data-opt="b">Connection</button>
+      <button type="button" class="quiz__opt" data-opt="c">Content-Type</button>
+      <button type="button" class="quiz__opt" data-opt="d">Host</button>
+    </div>
+    <p class="quiz__explain"><code>Content-Type</code> is a media type: <code>text/html</code> renders a document, <code>text/plain</code> shows the tags. <code>Content-Length</code> says how many bytes follow, <code>Connection</code> controls keep-alive, and <code>Host</code> is a request header naming the target site.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> A WSGI application returns <code>["&lt;h1&gt;Hi&lt;/h1&gt;"]</code>. What happens?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It works; the server encodes the strings for you</button>
+      <button type="button" class="quiz__opt" data-opt="b">A <code>TypeError</code>: the iterable must yield bytes, not strings</button>
+      <button type="button" class="quiz__opt" data-opt="c">The response is sent with no body</button>
+      <button type="button" class="quiz__opt" data-opt="d">The server raises <code>DisallowedHost</code></button>
+    </div>
+    <p class="quiz__explain">The contract is bytes on the wire, so the iterable must yield <code>bytes</code>. Encoding is the application's job precisely because the application knows the charset it promised in <code>Content-Type</code>.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why does Django ship <code>runserver</code> with a warning instead of using it everywhere?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It is a single-process development server with no hardening or process management</button>
+      <button type="button" class="quiz__opt" data-opt="b">It cannot serve HTML</button>
+      <button type="button" class="quiz__opt" data-opt="c">It does not implement WSGI</button>
+      <button type="button" class="quiz__opt" data-opt="d">It requires PostgreSQL</button>
+    </div>
+    <p class="quiz__explain"><code>runserver</code> is a WSGI server, but a minimal one: one process, auto-reload, verbose errors, static files served by Django itself. Production needs a real server (Gunicorn), a process manager, and static files served separately.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> In CampusHub, where does the code that decides "which function handles this path" live?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>settings.py</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>wsgi.py</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>manage.py</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>urls.py</code></button>
+    </div>
+    <p class="quiz__explain"><code>urls.py</code> is the URLconf: an ordered list of <code>path()</code> patterns matched top to bottom against the request path. <code>settings.py</code> holds configuration, <code>wsgi.py</code> exposes the application to a server, and <code>manage.py</code> is the command-line wrapper.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add a third route to your hand-written <code>server.py</code> at <code>/health</code> that returns <code>application/json</code> and <code>200 OK</code>. Then request it with <code>curl -i</code> and confirm the content type changed. Predict the response before you run it.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Extend CampusHub v0.1 with <code>/courses/</code>, which returns an HTML list of three hard-coded courses, and <code>/courses/&lt;code&gt;/</code>, which returns a 404 when the code is unknown. Use <code>HttpResponse(status=404)</code> rather than raising. Then write down, in one sentence each, which parts of this you would have to rewrite if the data came from a database instead of a Python dict.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Implement a WSGI middleware function that wraps your <code>app</code> and adds an <code>X-Response-Time-Ms</code> header to every response, including 404s. It must call <code>start_response</code> with the augmented header list. Then explain — in your README — why Django's equivalent is a class with <code>__call__</code> rather than a closure, and what the ordering in <code>MIDDLEWARE</code> implies for your header's visibility.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.1</h2>
+  <p class="build__tag">campus_hub → campus_hub/views.py, campus_hub/urls.py, .gitignore</p>
+
+  <p>You are shipping the smallest version of the project that proves the toolchain: a project that starts, a route you own, and a health endpoint you will keep for the rest of the course. Chapter 18 turns <code>/health/</code> into a real readiness probe — leave the URL alone.</p>
+
+  <p><strong>Definition of done for this version:</strong></p>
+  <ul>
+    <li><code>python manage.py runserver</code> starts with no warnings other than the expected migrations notice.</li>
+    <li><code>/</code> returns HTML containing "CampusHub".</li>
+    <li><code>/health/</code> returns JSON with <code>status: ok</code> and content type <code>application/json</code>.</li>
+    <li>An unknown path returns Django's 404 page.</li>
+    <li>One commit exists, and <code>.venv/</code> and <code>db.sqlite3</code> are not in it.</li>
+  </ul>
+
+  <p>Verification, in full:</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git status --short          # nothing staged, nothing untracked that should be ignored
+curl -s http://127.0.0.1:8000/ | grep CampusHub
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/nope/   # 404
+curl -s -H "Accept: application/json" http://127.0.0.1:8000/health/
+</code></pre>
+  </div>
+
+  <p>Write the answer to one question in <code>NOTES.md</code> before you close the chapter: <em>which layer of Figure 1 would I have to change to add a database, and which layers would not notice?</em> You will compare that answer with what you learn in Chapter 4.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview">MDN — An overview of HTTP</a> — the reference you will come back to whenever a header confuses you.</li>
+    <li><a href="https://peps.python.org/pep-3333/">PEP 3333 — WSGI</a> — short, precise, and the source of the contract you implemented.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/http/urls/">Django docs — URL dispatcher</a> — read after Chapter 2, when the examples will make sense.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/request-response/">Django docs — Request and response objects</a> — the API you will use in every view you write.</li>
+    <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Status">MDN — HTTP response status codes</a> — learn 200, 201, 204, 301, 302, 400, 403, 404, 409, 422, 500.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="01-the-web-before-frameworks">Mark chapter complete</button>
+</footer>

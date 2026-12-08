@@ -1,0 +1,824 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 5 · Services <span class="dot"></span> <span>Week 10</span></p>
+  <h1>Background jobs with Celery</h1>
+  <p class="lede">A student clicks Enrol, and the registrar wants a confirmation email. Sending it inside the request adds a network round trip to a transaction that already holds a row lock. This chapter moves that work out of the request entirely, and then deals with the three problems that appear the moment work becomes asynchronous: it can arrive twice, it can arrive before the database is ready for it, and it can fail while nobody is watching.</p>
+  <ul class="meta-row">
+    <li>Chapter 15</li>
+    <li>Advanced</li>
+    <li>120 minutes</li>
+    <li>CampusHub v1.5</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Decide what belongs in a request and what belongs on a queue, using an explicit latency budget rather than instinct.</li>
+    <li>Explain the roles of producer, broker, worker and result backend, and what "at-least-once delivery" obliges you to do.</li>
+    <li>Configure a Celery application inside a Django project with split settings, and run a worker and a scheduler.</li>
+    <li>Write a task with an idempotency guard, bounded retries and exponential backoff.</li>
+    <li>Dispatch work with <code>transaction.on_commit</code> and explain the exact race it prevents.</li>
+    <li>Test tasks and on-commit dispatch without a running broker, and describe what those tests do not prove.</li>
+    <li>Operate a worker: concurrency, queues, late acknowledgement, time limits and monitoring.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapters 11 and 13 complete: settings live in <code>config/settings/</code>, and Redis is already the cache backend at <code>redis://127.0.0.1:6379/1</code>.</li>
+    <li>CampusHub v1.4 runs, with the enrolment service in <code>catalog/services.py</code>.</li>
+    <li>Redis reachable locally. With Docker: <code>docker run --rm -p 6379:6379 redis:7-alpine</code>. Without it, install <code>redis-server</code> through your package manager, or run it inside WSL on Windows.</li>
+  </ul>
+</section>
+
+<h2>The 900 milliseconds you cannot afford</h2>
+
+<p>Enrolment currently does four things in sequence: lock the course row, check the seat count, insert the enrolment, commit. That is two queries and a transaction, roughly 5–15 ms against a local database. Adding a confirmation email changes the shape of the request completely. The SMTP conversation alone is 300–900 ms: DNS, TCP, TLS, the greeting, the envelope, the body, the queue acknowledgement. Worse, it happens <em>inside the transaction that holds the course lock</em>, so every other student enrolling in that course waits behind a mail server that might be having a bad afternoon.</p>
+
+<p>This is the general rule, and it is worth stating as a budget rather than a slogan. A page render has roughly 200 ms before a user notices; a form submission has about a second. Anything that can exceed that budget, or that is worth retrying independently, does not belong in the request/response cycle.</p>
+
+<table>
+  <thead>
+    <tr><th>Belongs in the request</th><th>Belongs on a queue</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Validating input and writing the row</td><td>Sending email, SMS or push notifications</td></tr>
+    <tr><td>Reading data for this page</td><td>Generating PDFs, thumbnails, exports</td></tr>
+    <tr><td>Decisions the user is waiting for</td><td>Calling third-party APIs that can be slow or down</td></tr>
+    <tr><td>Work that must fail the request if it fails</td><td>Work that should be retried later, without the user waiting</td></tr>
+    <tr><td>Anything under ~100 ms</td><td>Periodic reports, cleanup, reindexing, nightly aggregates</td></tr>
+  </tbody>
+</table>
+
+<p>The decision is not "is this slow?" but "must the user's response depend on the outcome?". Enrolment must succeed or fail in front of the student. The email must not: if the mail server is down, the enrolment is still valid, and the correct behaviour is to try again in a minute.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">What this chapter does not replace</p>
+  <p>A queue is not a fix for a slow query. If a page takes two seconds because of an N+1, moving the page to a worker makes it invisible rather than fast. Fix the query with Chapter 13's tools; use a queue for work that is genuinely not part of the response.</p>
+</div>
+
+<h2>Four processes and a queue</h2>
+
+<p><strong>Celery</strong> is a task queue system for Python. The word "queue" is doing real work: the web process does not call a function and wait; it serialises a message describing the call, hands it to a broker, and returns. A separate process, the worker, takes messages off the broker and executes them. Everything else in this chapter follows from that indirection.</p>
+
+<figure class="figure">
+<pre class="diagram">┌──────────────┐  .delay(id)  ┌───────────────┐  deliver   ┌───────────────┐
+│ Django web   │─────────────▶│    broker     │───────────▶│    worker     │
+│ (producer)   │   JSON msg   │   (Redis)     │            │  (celery)     │
+└──────────────┘              └───────┬───────┘            └───────┬───────┘
+                                      │ queue: celery              │
+┌──────────────┐    schedule          │                     executes
+│  beat        │──────────────────────┘                            │
+│ (scheduler)  │                                            ┌──────▼───────┐
+└──────────────┘                                            │ result store │
+                                                            │  (optional)  │
+                                                            └──────────────┘</pre>
+  <figcaption><b>Figure 1.</b> The web process and the worker share a database and a broker, and nothing else. They may run on different machines, which is the point.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Producer</strong> — any process that calls <code>task.delay()</code> or <code>task.apply_async()</code>. In CampusHub that is a view, a service function or another task.</li>
+  <li><strong>Broker</strong> — the durable message store. Redis is the common choice for Django projects; RabbitMQ is the more capable one, with per-message acknowledgement and routing semantics that Redis approximates. For a course project and most products, Redis is enough.</li>
+  <li><strong>Worker</strong> — a long-running process, started with the <code>celery</code> command, that consumes messages and runs your Python code. It imports your Django project, so migrations and model changes apply to it too.</li>
+  <li><strong>Result backend</strong> — where return values are stored if you ask for them. Optional, and easy to over-use: every stored result is bytes in Redis that nobody deletes. If no code reads a task's return value, do not configure a backend for it.</li>
+  <li><strong>Beat</strong> — a separate scheduler process that enqueues periodic tasks at fixed times. It is not a worker, and running two beats duplicates every scheduled job.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">At-least-once, not exactly-once</p>
+  <p>Celery's default acknowledgement mode acknowledges a message when the worker <em>receives</em> it. If the worker crashes mid-task, the message is gone: that is at-most-once, which loses work. Setting <code>task_acks_late = True</code> acknowledges after the task returns, so a crash means redelivery: at-least-once, which duplicates work. There is no exactly-once mode, because the broker and your side effect (an email, a payment) cannot be committed in one transaction. Every serious queue therefore pushes the problem onto you: <strong>tasks must be idempotent</strong> — running the same message twice must produce the same observable result as running it once. That single sentence explains most of the design decisions in this chapter.</p>
+</div>
+
+<h2>Wiring Celery into a Django project</h2>
+
+<p>Two packages: Celery itself and the Redis client. The <code>[redis]</code> extra pulls the right dependency, so you do not have to guess at versions.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install "celery[redis]~=5.4"
+python -m pip freeze &gt; requirements.txt
+</code></pre>
+</div>
+
+<p>The Celery application lives beside the settings package, in <code>config/celery.py</code>. It is a small file with three jobs: create the app, read configuration from Django settings under the <code>CELERY_</code> namespace, and discover <code>tasks.py</code> modules in every installed app.</p>
+
+<div class="code" data-file="config/celery.py" data-lang="python">
+<pre><code class="language-python">import os
+
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.local")
+
+app = Celery("campus_hub")
+
+# Every CELERY_* setting in Django settings becomes app.conf.&lt;lowercase&gt;.
+app.config_from_object("django.conf:settings", namespace="CELERY")
+
+# Finds tasks.py in every app listed in INSTALLED_APPS.
+app.autodiscover_tasks()
+</code></pre>
+</div>
+
+<p>The app must exist when Django starts, or <code>@shared_task</code> has nothing to register against. Importing it from the package initialiser is the documented convention:</p>
+
+<div class="code" data-file="config/__init__.py" data-lang="python">
+<pre><code class="language-python">from .celery import app as celery_app
+
+__all__ = ("celery_app",)
+</code></pre>
+</div>
+
+<p>Now the settings. These go in <code>config/settings/base.py</code>, because they are true in every environment; only the URLs change per environment, and those come from the environment variables Chapter 11 established.</p>
+
+<div class="code" data-file="config/settings/base.py (additions)" data-lang="python">
+<pre><code class="language-python">from celery.schedules import crontab
+
+CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://127.0.0.1:6379/0")
+CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default="redis://127.0.0.1:6379/2")
+
+CELERY_TASK_SERIALIZER = "json"
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TIMEZONE = "UTC"
+CELERY_ENABLE_UTC = True
+
+# Redeliver a task if the worker dies mid-execution. See "at-least-once".
+CELERY_TASK_ACKS_LATE = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+
+CELERY_TASK_TIME_LIMIT = 60 * 5
+CELERY_TASK_SOFT_TIME_LIMIT = 60 * 4
+CELERY_RESULT_EXPIRES = 60 * 60
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+
+CELERY_BEAT_SCHEDULE = {
+    "nightly-enrollment-report": {
+        "task": "catalog.tasks.nightly_enrollment_report",
+        "schedule": crontab(hour=2, minute=0),
+    },
+}
+
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="registrar@campus.example")
+ADVISORS_EMAIL = env("ADVISORS_EMAIL", default="advisors@campus.example")
+</code></pre>
+</div>
+
+<p>Note the Redis database indexes. Django's cache from Chapter 13 uses <code>/1</code>; the broker uses <code>/0</code> and results <code>/2</code>. Sharing one index between a cache and a queue works until someone runs <code>FLUSHDB</code> to clear a stale cache and deletes every pending job with it.</p>
+
+<div class="code" data-file=".env (additions)" data-lang="ini">
+<pre><code class="language-ini">CELERY_BROKER_URL=redis://127.0.0.1:6379/0
+CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/2
+DEFAULT_FROM_EMAIL=registrar@campus.example
+ADVISORS_EMAIL=advisors@campus.example
+</code></pre>
+</div>
+
+<p>Start a worker in its own terminal. On Windows the default prefork pool is not supported, so use the solo pool; on macOS and Linux, leave the default.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># terminal 2 — leave it running
+celery -A config worker --loglevel=INFO            # macOS / Linux
+celery -A config worker --loglevel=INFO --pool=solo  # Windows
+</code></pre>
+</div>
+
+<p>You should see a banner listing the discovered tasks, then <code>celery@host ready</code>. If the task list is empty, autodiscovery did not find <code>catalog/tasks.py</code>: either the file does not exist yet, or the app is missing from <code>INSTALLED_APPS</code>.</p>
+
+<h2>A task is a function with a contract</h2>
+
+<p>The task itself is ordinary Python with one constraint that shapes everything: <strong>its arguments must survive JSON serialisation</strong>. Pass an ID, not a model instance. Pickling a Django model into a queue is a classic mistake: the object is a snapshot from the moment of dispatch, it carries a database connection that cannot be pickled in some configurations, and the worker may deserialise a stale row.</p>
+
+<div class="code" data-file="catalog/tasks.py (first version)" data-lang="python">
+<pre><code class="language-python">import logging
+
+from celery import shared_task
+from django.conf import settings
+from django.core.mail import send_mail
+
+from .models import Enrollment
+
+logger = logging.getLogger(__name__)
+
+
+@shared_task
+def send_enrollment_confirmation(enrollment_id: int) -&gt; str:
+    enrollment = Enrollment.objects.select_related("student", "course", "course__term").get(
+        pk=enrollment_id
+    )
+    send_mail(
+        subject=f"Enrolled in {enrollment.course.code}",
+        message=f"You are enrolled in {enrollment.course.title}.",
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[enrollment.student.email],
+    )
+    return "sent"
+</code></pre>
+</div>
+
+<p>Use <code>@shared_task</code> rather than <code>@app.task</code>. The difference matters more than it looks: <code>shared_task</code> registers against whichever app is current, so the module can be imported by tests, by a second project, or by a reusable app without importing a concrete Celery instance and triggering configuration as a side effect.</p>
+
+<p>Dispatch it with <code>.delay()</code> when the arguments are simple, and <code>.apply_async()</code> when you need control over routing or timing:</p>
+
+<div class="code" data-file="catalog/views.py (illustration)" data-lang="python">
+<pre><code class="language-python">send_enrollment_confirmation.delay(enrollment.pk)
+
+# Same call, with scheduling options:
+send_enrollment_confirmation.apply_async(
+    args=[enrollment.pk],
+    countdown=30,          # run no earlier than 30 s from now
+    queue="emails",        # route to a specific queue
+)
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">Received unregistered task of type …</p>
+  <p>You dispatch a task and the worker logs <code>Received unregistered task of type 'catalog.tasks.send_enrollment_confirmation'</code>. The message was delivered, but the worker has no function registered under that name. In practice this means the worker started before <code>catalog/tasks.py</code> existed, or it was started with the wrong application (<code>-A campus_hub</code> instead of <code>-A config</code>) so autodiscovery never ran. Restart the worker, then confirm with <code>celery -A config inspect registered</code>. A subtler variant is a renamed task: old messages still in the queue reference the old name and will fail forever, which is why renaming a deployed task needs a drain step, not just a deploy.</p>
+</div>
+
+<h2>Retries and the idempotency obligation</h2>
+
+<p>Networks fail. Mail servers time out. A task that raises is, by default, marked failed and dropped; Celery will not try again unless you ask it to. The simplest form is a retry policy on the decorator, which retries on any exception with exponential backoff:</p>
+
+<div class="code" data-file="catalog/tasks.py (retry variants)" data-lang="python">
+<pre><code class="language-python">@shared_task(autoretry_for=(TimeoutError,), retry_backoff=True, max_retries=5)
+def fetch_course_syllabus(course_id: int) -&gt; str:
+    ...
+</code></pre>
+</div>
+
+<p><code>autoretry_for</code> is concise but blunt: it cannot distinguish a transient timeout from a permanent failure, and it cannot release a claim it took before failing. When the task has side effects, retry explicitly:</p>
+
+<div class="code" data-file="catalog/tasks.py (explicit retry)" data-lang="python">
+<pre><code class="language-python">@shared_task(bind=True, max_retries=5)
+def send_enrollment_confirmation(self, enrollment_id: int) -&gt; str:
+    ...
+    except Exception as exc:
+        countdown = min(30 * 2 ** self.request.retries, 3600)
+        raise self.retry(exc=exc, countdown=countdown)
+</code></pre>
+</div>
+
+<p><code>bind=True</code> passes the task instance as <code>self</code>, which is how you read <code>self.request.retries</code> and call <code>self.retry()</code>. The backoff above waits 30 s, 60 s, 120 s, 240 s, 480 s and then gives up — capped at an hour so a long outage does not produce a retry a week later. Give up deliberately: an unbounded retry loop is an outage that never ends and never alerts.</p>
+
+<p>Retries create duplicates, and duplicates are why the task needs a guard. Here is the complete version. The important part is the conditional <code>UPDATE</code>: it both tests and claims the work in a single atomic statement, so two workers running the same message cannot both send.</p>
+
+<div class="code" data-file="catalog/tasks.py (complete task)" data-lang="python">
+<pre><code class="language-python">import logging
+
+from celery import shared_task
+from django.conf import settings
+from django.core.mail import send_mail
+from django.utils import timezone
+
+from .models import Enrollment
+
+logger = logging.getLogger(__name__)
+
+
+@shared_task(bind=True, max_retries=5)
+def send_enrollment_confirmation(self, enrollment_id: int) -&gt; str:
+    """Email one student about one enrolment. Safe to run more than once."""
+    try:
+        enrollment = (
+            Enrollment.objects.select_related("student", "course", "course__term")
+            .get(pk=enrollment_id)
+        )
+    except Enrollment.DoesNotExist:
+        logger.warning("enrollment %s vanished before the task ran", enrollment_id)
+        return "missing"
+
+    if not enrollment.student.email:
+        return "no-email"
+
+    claimed = Enrollment.objects.filter(
+        pk=enrollment_id, confirmation_sent_at__isnull=True
+    ).update(confirmation_sent_at=timezone.now())
+    if not claimed:
+        return "duplicate"
+
+    try:
+        send_mail(
+            subject=f"Enrolled in {enrollment.course.code}",
+            message=(
+                f"Hello {enrollment.student.display_name or enrollment.student.username},\n\n"
+                f"You are enrolled in {enrollment.course.code} — "
+                f"{enrollment.course.title} ({enrollment.course.term.name}).\n"
+            ),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[enrollment.student.email],
+            fail_silently=False,
+        )
+    except Exception as exc:
+        # Release the claim so the retry can send the email after all.
+        Enrollment.objects.filter(pk=enrollment_id).update(confirmation_sent_at=None)
+        countdown = min(30 * 2 ** self.request.retries, 3600)
+        raise self.retry(exc=exc, countdown=countdown)
+
+    logger.info("confirmation sent for enrollment %s", enrollment_id)
+    return "sent"
+</code></pre>
+</div>
+
+<p>Three details are worth dwelling on. The guard column is part of <code>Enrollment</code>, so the claim survives a worker restart — an in-memory dictionary would not. Releasing the claim on failure is a trade-off: it allows a duplicate email if the process dies between <code>send_mail</code> returning and the commit, which is the lesser evil compared with never sending. And the <code>DoesNotExist</code> branch returns instead of raising: a message for a row that has been deleted is not an error worth retrying five times.</p>
+
+<h2>The bug that ships to production</h2>
+
+<p>Now the part that costs people weekends. The natural place to dispatch the task is inside <code>enroll_student</code>, right after the row is created:</p>
+
+<div class="code" data-file="catalog/services.py (wrong)" data-lang="python">
+<pre><code class="language-python">@transaction.atomic
+def enroll_student(*, student, course: Course) -&gt; Enrollment:
+    locked = Course.objects.select_for_update().get(pk=course.pk)
+    ...
+    enrollment = Enrollment.objects.create(student=student, course=locked)
+    send_enrollment_confirmation.delay(enrollment.pk)   # ← 9 ms too early
+    return enrollment
+</code></pre>
+</div>
+
+<p>It passes every test and fails in production under load. The transaction has not committed when <code>delay()</code> returns, so the row is invisible to every other connection. The worker is fast; it picks the message up immediately, queries <code>Enrollment</code> by primary key, and finds nothing. With <code>ATOMIC_REQUESTS</code> enabled the window is even wider, because the transaction wraps the whole view rather than one function.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why <code>on_commit</code> is the correct queue, not a workaround</p>
+  <p><code>transaction.on_commit(fn)</code> registers a callback that runs only if and when the surrounding transaction commits. On rollback it never runs, which is exactly right: no enrolment, no email. It runs synchronously at the moment of commit, in the web process, so it should enqueue and return — never do I/O inside it. The deeper point is that this is a <em>dual-write problem</em>: the database and the broker are two systems, and you cannot commit to both atomically. <code>on_commit</code> shrinks the failure window to "crash between commit and enqueue", which loses the message but never sends one for a row that does not exist. Closing that last window needs a transactional outbox — write the message into a table in the same transaction, and have a relay task drain it. That is what the stretch exercise builds, and it is the answer to give when an interviewer asks how you guarantee a message is published exactly once with the data change.</p>
+</div>
+
+<div class="code" data-file="catalog/services.py (correct)" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+from .tasks import send_enrollment_confirmation
+
+@transaction.atomic
+def enroll_student(*, student, course: Course) -&gt; Enrollment:
+    locked = Course.objects.select_for_update().get(pk=course.pk)
+    ...
+    enrollment = Enrollment.objects.create(student=student, course=locked)
+
+    # Runs after COMMIT, never on rollback. Enqueue and return.
+    transaction.on_commit(
+        lambda: send_enrollment_confirmation.delay(enrollment.pk)
+    )
+    return enrollment
+</code></pre>
+</div>
+
+<p>The lambda captures the PK, not the instance. Capture <code>enrollment.pk</code> into a local variable if the enclosing scope reassigns <code>enrollment</code>; a late-binding closure pointing at a reassigned name is a genuine source of bugs in longer functions.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">on_commit and tests</p>
+  <p><code>pytest-django</code> wraps each test in a transaction that is rolled back, so a commit never happens and your callback never fires. Tests either use <code>django_capture_on_commit_callbacks(execute=True)</code> around the call, or <code>TestCase.captureOnCommitCallbacks(execute=True)</code> in Django's own test runner. Without this, the test passes while asserting nothing at all — the assertion is on an email that was never meant to be sent yet.</p>
+</div>
+
+<h2>Scheduling with Beat</h2>
+
+<p>Periodic work uses a second process. <code>celery beat</code> reads <code>celery.beat_schedule</code> and enqueues tasks at the configured times; it does not execute anything itself, so a scheduler with no worker produces a growing queue and no results. The schedule above uses <code>crontab(hour=2, minute=0)</code>, which means 02:00 in <code>CELERY_TIMEZONE</code> — UTC here, a decision that matters when "nightly" must mean the registrar's night rather than the server's.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># terminal 3 — the scheduler, one instance only
+celery -A config beat --loglevel=INFO
+
+# confirm the schedule is registered
+celery -A config inspect scheduled
+</code></pre>
+</div>
+
+<p>Two identical beat processes both fire the same job at the same second, which produces duplicate reports and, worse, teaches you to ignore duplicates. Run exactly one, and treat it as a singleton in your deployment: one replica, no autoscaling, restarted with the same care as a database. If you need high availability, use a lock (Redis <code>SET NX</code> with a TTL) inside the task rather than two schedulers.</p>
+
+<p>For development, <code>celery -A config worker -B</code> embeds the scheduler. It is convenient and explicitly discouraged for production, because restarting the worker restarts the schedule and a crash takes both down at once.</p>
+
+<h2>Operating a worker</h2>
+
+<p>A worker is a process you deploy, monitor and restart, and its defaults are tuned for throughput rather than for your workload. The settings that matter in practice:</p>
+
+<table>
+  <thead>
+    <tr><th>Setting / flag</th><th>What it changes</th><th>When to change it</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>--concurrency</code></td><td>Number of worker processes (prefork pool).</td><td>Start at CPU cores; raise for I/O-bound tasks. Celery is not async, so each slot is a process.</td></tr>
+    <tr><td><code>task_acks_late</code></td><td>Acknowledge after completion, not on receipt.</td><td>Always, for work you cannot afford to lose. Requires idempotent tasks.</td></tr>
+    <tr><td><code>worker_prefetch_multiplier</code></td><td>How many messages a worker reserves ahead of time.</td><td><code>1</code> for long tasks, so one slow job does not starve the queue behind it.</td></tr>
+    <tr><td><code>--max-tasks-per-child</code></td><td>Recycle a worker process after N tasks.</td><td>When a library leaks memory; a pragmatic mitigation, not a fix.</td></tr>
+    <tr><td><code>task_time_limit</code></td><td>Hard kill after N seconds.</td><td>Always set one. A hung task holds a slot forever.</td></tr>
+    <tr><td><code>-Q emails,default</code></td><td>Consume named queues only.</td><td>When slow and fast work must not compete for the same workers.</td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">celery -A config worker -l INFO --concurrency=4 -Q default,emails
+celery -A config inspect active          # what is running now
+celery -A config inspect reserved        # prefetched but not started
+celery -A config purge                   # empty the queue (destructive)
+celery -A config status                  # which workers are alive
+</code></pre>
+</div>
+
+<p>For visibility, <strong>Flower</strong> is a web UI over the broker and workers: task history, rates, retries and a live worker list. Run it as its own process and never expose it publicly without authentication.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install flower
+celery -A config flower --port=5555
+# open http://127.0.0.1:5555
+</code></pre>
+</div>
+
+<h2>Testing tasks without a broker</h2>
+
+<p>A unit test should not need Redis. Celery provides <strong>eager mode</strong>, which executes a task inline in the calling process instead of enqueueing it. Set it on the app, not on Django settings: <code>app.config_from_object</code> took a snapshot at import time, so changing <code>settings.CELERY_TASK_ALWAYS_EAGER</code> during a test has no effect on the already-configured app. That mismatch is a common half-hour of confusion.</p>
+
+<div class="code" data-file="tests/conftest.py (addition)" data-lang="python">
+<pre><code class="language-python">import pytest
+
+from config.celery import app as celery_app
+
+
+@pytest.fixture(autouse=True)
+def celery_eager():
+    """Run tasks inline; no broker, no worker, no waiting."""
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = True
+    yield
+    celery_app.conf.task_always_eager = False
+    celery_app.conf.task_eager_propagates = False
+</code></pre>
+</div>
+
+<div class="code" data-file="tests/test_tasks.py" data-lang="python">
+<pre><code class="language-python">import pytest
+
+from catalog.services import enroll_student
+from catalog.tasks import send_enrollment_confirmation
+
+
+@pytest.mark.django_db
+def test_enrolment_sends_one_confirmation(
+    django_capture_on_commit_callbacks, mailoutbox, student, course
+):
+    with django_capture_on_commit_callbacks(execute=True):
+        enrollment = enroll_student(student=student, course=course)
+
+    assert len(mailoutbox) == 1
+    assert mailoutbox[0].to == [student.email]
+    assert course.code in mailoutbox[0].subject
+
+    # Re-running the same message must not send a second email.
+    assert send_enrollment_confirmation.apply(args=[enrollment.pk]).get() == "duplicate"
+    assert len(mailoutbox) == 1
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">What eager mode does not test</p>
+  <p>It does not touch the broker, so it cannot catch a wrong URL, a Redis outage, or a message that fails to serialise. It also does not reproduce redelivery: a retry in eager mode runs inline and immediately, not after the countdown a real broker would honour. Keep one integration test that runs against a real broker in CI — enqueue a trivial task and assert it completes — and treat the eager tests as unit tests of your task's logic. Claiming "the queue works" from an eager test is a claim you have not verified.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Write <code>release_expired_waitlist()</code> in <code>catalog/tasks.py</code>. It marks every enrolment that has been <code>WAITLISTED</code> for more than 14 days as <code>DROPPED</code> and returns the number of rows changed. It must be safe to run twice, and it must not touch <code>ENROLLED</code> students. Then add it to the beat schedule for 03:15 daily.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>One conditional <code>UPDATE</code> is both idempotent and efficient: the time window is the guard, so a second run inside the same window matches nothing. Do not loop over rows and call <code>save()</code> — that issues one query per row and fires signals you do not want.</p>
+    <div class="code" data-file="catalog/tasks.py" data-lang="python">
+<pre><code class="language-python">from datetime import timedelta
+
+from django.utils import timezone
+
+
+@shared_task
+def release_expired_waitlist() -&gt; int:
+    cutoff = timezone.now() - timedelta(days=14)
+    changed = (
+        Enrollment.objects.filter(
+            status=Enrollment.Status.WAITLISTED,
+            enrolled_at__lt=cutoff,
+        ).update(status=Enrollment.Status.DROPPED)
+    )
+    logger.info("released %s expired waitlist entries", changed)
+    return changed
+</code></pre>
+    </div>
+    <p>And in <code>CELERY_BEAT_SCHEDULE</code>:</p>
+    <div class="code" data-file="config/settings/base.py" data-lang="python">
+<pre><code class="language-python">CELERY_BEAT_SCHEDULE = {
+    "release-expired-waitlist": {
+        "task": "catalog.tasks.release_expired_waitlist",
+        "schedule": crontab(hour=3, minute=15),
+    },
+}
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="15">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A task is dispatched with <code>.delay(pk)</code> inside an open transaction. The worker starts it immediately. What is the most likely failure?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The row is not visible yet, so the task raises <code>DoesNotExist</code></button>
+      <button type="button" class="quiz__opt" data-opt="b">The task runs twice because the message is duplicated</button>
+      <button type="button" class="quiz__opt" data-opt="c">The transaction deadlocks against the worker</button>
+      <button type="button" class="quiz__opt" data-opt="d">Celery rejects messages sent from inside <code>atomic()</code></button>
+    </div>
+    <p class="quiz__explain">Until <code>COMMIT</code>, the insert exists only inside the web process's transaction. A different connection — the worker's — cannot see it. <code>transaction.on_commit</code> defers dispatch until the row is durable. Celery has no idea a transaction is open; it does not reject anything.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Redis is down and a view calls <code>task.delay()</code>. What does the student see?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The request succeeds; the task is queued on disk and sent later</button>
+      <button type="button" class="quiz__opt" data-opt="b">The request succeeds; the task is silently dropped</button>
+      <button type="button" class="quiz__opt" data-opt="c">A 500, because publishing raises <code>kombu.exceptions.OperationalError</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">The request hangs until Redis returns</button>
+    </div>
+    <p class="quiz__explain">Publishing is synchronous and can fail. Celery has no disk buffer of its own; that is the broker's job. This is why dispatch belongs in <code>on_commit</code> only when a lost message is acceptable, and why critical work uses an outbox table or a transactional broker.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> What does <code>task_always_eager = True</code> change?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It gives every task a higher priority in the queue</button>
+      <button type="button" class="quiz__opt" data-opt="b">Tasks run inline in the calling process instead of being sent to a broker</button>
+      <button type="button" class="quiz__opt" data-opt="c">It disables retries so failures surface immediately</button>
+      <button type="button" class="quiz__opt" data-opt="d">It makes the worker execute one task at a time</button>
+    </div>
+    <p class="quiz__explain">Eager mode executes the task body synchronously, which is useful for tests of task logic. It bypasses serialisation, the broker and real retry timing, so it cannot prove the queue is correctly configured.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Why must a task with <code>acks_late = True</code> be idempotent?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Because late acknowledgement sends the message to every worker</button>
+      <button type="button" class="quiz__opt" data-opt="b">Because Celery retries every task three times by default</button>
+      <button type="button" class="quiz__opt" data-opt="c">Because the result backend deletes the return value</button>
+      <button type="button" class="quiz__opt" data-opt="d">Because a worker that dies after doing the work but before acknowledging causes redelivery</button>
+    </div>
+    <p class="quiz__explain">Acknowledgement after completion trades lost work for duplicated work. The broker cannot know whether the side effect happened, so it redelivers. Idempotency — a claim column, a conditional update, a natural key — is what makes that safe. Celery's default is <code>acknowledge on receipt</code>, which loses the task instead.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">5</span> Two <code>celery beat</code> processes are running the same schedule. What happens?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Beat elects a leader and only one fires</button>
+      <button type="button" class="quiz__opt" data-opt="b">Every scheduled task is enqueued twice, once per scheduler</button>
+      <button type="button" class="quiz__opt" data-opt="c">The broker rejects the second scheduler</button>
+      <button type="button" class="quiz__opt" data-opt="d">Nothing, as long as the workers use different queues</button>
+    </div>
+    <p class="quiz__explain">There is no coordination between beat instances: each reads the schedule and publishes. Beat is a singleton. High availability comes from a lock inside the task or a scheduler with a distributed lock, not from running two schedulers.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Stop Redis, then click Enrol in the running app. Read the traceback in the web terminal and identify the exception class. Restart Redis and confirm the same action succeeds. Write one sentence in <code>NOTES.md</code> describing what the student saw, and one describing what you would want them to see instead.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>45–60 min</span></p>
+    <p>Chapter 6's waitlist exercise promotes the oldest waitlisted student when a seat frees. Add <code>send_waitlist_promotion(student_id, course_id)</code> and dispatch it from <code>drop_course</code> with <code>on_commit</code>. It must not email a student who has since been promoted or has dropped. Write two tests: one for the happy path, one that calls the task twice and asserts a single email.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>2–3 h</span></p>
+    <p>Implement a transactional outbox. Add an <code>OutboxMessage</code> model (topic, payload as JSON, created_at, published_at) written inside the same transaction as the enrolment, and a relay task that drains unpublished rows, publishes them, and marks them published. Then write <code>docs/adr/0002-background-jobs.md</code> comparing the outbox with the bare <code>on_commit</code> approach: what each loses on a crash, what each costs in complexity, and which you would ship for CampusHub. This is the artifact an interviewer will ask about.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.5</h2>
+  <p class="build__tag">campus_hub → config/celery.py, config/__init__.py, config/settings/base.py, catalog/tasks.py, catalog/models.py, catalog/services.py, tests/test_tasks.py</p>
+
+  <p>You are adding a queue, a worker, a scheduler, one idempotent task with retries, one scheduled report, and the tests that prove the dispatch happens after commit. Keep both terminals visible: the web server's log will show nothing about the email, because the email is not sent by the web server any more.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Install and configure</p>
+      <p>Install, then add the settings block from earlier in this chapter to <code>config/settings/base.py</code>, including the <code>crontab</code> import at the top. Add the four variables to <code>.env</code> and to <code>.env.example</code>.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install "celery[redis]~=5.4"
+python -m pip freeze &gt; requirements.txt
+python manage.py check
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Create the Celery application</p>
+      <p><code>config/celery.py</code> exactly as shown earlier, and prepend the two lines to <code>config/__init__.py</code>. The import in <code>__init__</code> is what makes <code>@shared_task</code> work when Django starts.</p>
+      <div class="code" data-file="config/__init__.py" data-lang="python">
+<pre><code class="language-python">from .celery import app as celery_app
+
+__all__ = ("celery_app",)
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Add the idempotency column</p>
+      <p>This is the smallest possible schema change and the one that makes retries safe. <code>null=True</code> because "not sent yet" is genuinely unknown, unlike an empty timestamp.</p>
+      <div class="code" data-file="catalog/models.py (add to Enrollment)" data-lang="python">
+<pre><code class="language-python">confirmation_sent_at = models.DateTimeField(null=True, blank=True)
+</code></pre>
+      </div>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+python manage.py migrate
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Write the tasks</p>
+      <p>Create <code>catalog/tasks.py</code> with the confirmation task from earlier plus the nightly report. The report is a single annotated query, not a loop over courses — Chapter 13's habit applied to a job nobody is watching.</p>
+      <div class="code" data-file="catalog/tasks.py" data-lang="python">
+<pre><code class="language-python">import logging
+
+from celery import shared_task
+from django.conf import settings
+from django.core.mail import send_mail
+from django.db.models import Count, Q
+from django.utils import timezone
+
+from .models import Course, Enrollment
+
+logger = logging.getLogger(__name__)
+
+
+@shared_task(bind=True, max_retries=5)
+def send_enrollment_confirmation(self, enrollment_id: int) -&gt; str:
+    """Email one student about one enrolment. Safe to run more than once."""
+    try:
+        enrollment = (
+            Enrollment.objects.select_related("student", "course", "course__term")
+            .get(pk=enrollment_id)
+        )
+    except Enrollment.DoesNotExist:
+        logger.warning("enrollment %s vanished before the task ran", enrollment_id)
+        return "missing"
+
+    if not enrollment.student.email:
+        return "no-email"
+
+    claimed = Enrollment.objects.filter(
+        pk=enrollment_id, confirmation_sent_at__isnull=True
+    ).update(confirmation_sent_at=timezone.now())
+    if not claimed:
+        return "duplicate"
+
+    try:
+        send_mail(
+            subject=f"Enrolled in {enrollment.course.code}",
+            message=(
+                f"Hello {enrollment.student.display_name or enrollment.student.username},\n\n"
+                f"You are enrolled in {enrollment.course.code} — "
+                f"{enrollment.course.title} ({enrollment.course.term.name}).\n"
+            ),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[enrollment.student.email],
+            fail_silently=False,
+        )
+    except Exception as exc:
+        Enrollment.objects.filter(pk=enrollment_id).update(confirmation_sent_at=None)
+        countdown = min(30 * 2 ** self.request.retries, 3600)
+        raise self.retry(exc=exc, countdown=countdown)
+
+    logger.info("confirmation sent for enrollment %s", enrollment_id)
+    return "sent"
+
+
+@shared_task
+def nightly_enrollment_report() -&gt; int:
+    """Email advisors a per-course seat report. Idempotent by construction."""
+    rows = (
+        Course.objects.filter(is_published=True)
+        .annotate(
+            seated=Count(
+                "enrollments",
+                filter=Q(enrollments__status=Enrollment.Status.ENROLLED),
+            ),
+            waitlisted=Count(
+                "enrollments",
+                filter=Q(enrollments__status=Enrollment.Status.WAITLISTED),
+            ),
+        )
+        .order_by("code")
+        .values_list("code", "title", "capacity", "seated", "waitlisted")
+    )
+
+    lines = [
+        f"{code:8} {title[:40]:40} {seated:>3}/{capacity:<3} waitlist {waitlisted}"
+        for code, title, capacity, seated, waitlisted in rows
+    ]
+    if not lines:
+        logger.info("nightly report skipped: no published courses")
+        return 0
+
+    send_mail(
+        subject=f"Enrolment report {timezone.localdate():%Y-%m-%d}",
+        message="\n".join(lines),
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[settings.ADVISORS_EMAIL],
+        fail_silently=False,
+    )
+    return len(lines)
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Dispatch after the commit</p>
+      <p>Change the end of <code>enroll_student</code> in <code>catalog/services.py</code>. The two lines replacing the bare <code>return</code> are the whole point of the chapter; keep the import at the top of the module.</p>
+      <div class="code" data-file="catalog/services.py" data-lang="python">
+<pre><code class="language-python"># Add this with the other imports at the top of the module.
+from .tasks import send_enrollment_confirmation
+
+
+# Then, at the end of enroll_student(), replace `return enrollment` with:
+    transaction.on_commit(
+        lambda: send_enrollment_confirmation.delay(enrollment.pk)
+    )
+    return enrollment
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">6</span> Test without a broker</p>
+      <p>Add the eager fixture to <code>tests/conftest.py</code> and create <code>tests/test_tasks.py</code>. Run only these tests first; they must pass with Redis stopped.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># with your broker stopped (Ctrl-C the redis container or service):
+pytest tests/test_tasks.py -q
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">7</span> Run the real stack</p>
+      <p>Three terminals: Redis, the web server, the worker. Enrol as a student and watch the <em>worker</em> print the email — the local settings still use the console backend from Chapter 11.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># 1: broker
+docker run --rm -p 6379:6379 redis:7-alpine
+
+# 2: web
+python manage.py runserver
+
+# 3: worker
+celery -A config worker --loglevel=INFO --pool=solo   # omit --pool on macOS/Linux
+
+# 4: trigger from the shell, without touching the browser
+python manage.py shell -c "
+from catalog.models import Enrollment
+from catalog.tasks import send_enrollment_confirmation
+pk = Enrollment.objects.filter(status='enrolled').values_list('pk', flat=True).first()
+print(send_enrollment_confirmation.delay(pk).get(timeout=10))
+"
+</code></pre>
+      </div>
+      <p>Expected: the worker logs <code>Task catalog.tasks.send_enrollment_confirmation succeeded</code> and prints an email body to its own stdout. Run the same command again and it returns <code>duplicate</code> with no second email — the claim column doing its job.</p>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v1.5:</strong></p>
+  <ul>
+    <li><code>celery -A config inspect registered</code> lists both tasks.</li>
+    <li>Enrolling through the UI produces exactly one email, printed by the worker, never by the web server.</li>
+    <li>Re-running the task manually returns <code>duplicate</code> and sends nothing.</li>
+    <li><code>pytest tests/test_tasks.py -q</code> passes with Redis stopped.</li>
+    <li>Rolling back an enrolment transaction sends no email — verify with a deliberate <code>raise</code> after the create inside a test, or by reading the <code>on_commit</code> test.</li>
+    <li>The nightly report runs once when triggered manually: <code>nightly_enrollment_report.delay().get()</code>.</li>
+  </ul>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git add -A
+git commit -m "ch15: move enrolment email and nightly report to Celery with on_commit dispatch"
+</code></pre>
+  </div>
+
+  <div class="callout callout--warn">
+    <p class="callout__title">Before you close the laptop</p>
+    <p>Stop the worker and the scheduler. A worker left running against a development database will happily consume messages from a schema you have since migrated, and the resulting <code>UndefinedColumn</code> errors in a terminal you forgot about are a confusing way to start the next chapter. Chapter 17 puts all four processes under Compose so they start and stop together.</p>
+  </div>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html">Celery — First steps with Django</a> — the canonical configuration, including the <code>config/__init__.py</code> import that trips people up.</li>
+    <li><a href="https://docs.celeryq.dev/en/stable/userguide/tasks.html">Celery — Tasks</a> — retries, <code>bind</code>, task states and the full list of execution options.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/transactions/#django.db.transaction.on_commit">Django docs — <code>on_commit</code></a> — read the caveats section; it names the exact failure this chapter is built around.</li>
+    <li><a href="https://docs.celeryq.dev/en/stable/userguide/workers.html">Celery — Workers guide</a> — concurrency, prefetch, queues and graceful shutdown.</li>
+    <li><a href="https://microservices.io/patterns/data/transactional-outbox.html">Transactional outbox pattern</a> — the design the stretch exercise asks you to build and defend.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="15-background-jobs-with-celery">Mark chapter complete</button>
+</footer>

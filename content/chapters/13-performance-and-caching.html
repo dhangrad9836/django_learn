@@ -1,0 +1,919 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 4 · Engineering quality <span class="dot"></span> <span>Week 13</span></p>
+  <h1>Performance and caching</h1>
+  <p class="lede">Slow pages are a correctness problem with a latency budget: they cost money, they lose enrolments, and they hide bugs such as the N+1 queries you have been writing since Chapter 5. This chapter measures CampusHub, removes the duplicate work, adds two indexes you can justify, caches a page fragment with invalidation that actually fires, and locks the result behind a query budget in CI.</p>
+  <ul class="meta-row">
+    <li>Chapter 13</li>
+    <li>Advanced</li>
+    <li>120 minutes</li>
+    <li>CampusHub v1.3</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>State a latency budget in milliseconds and decide which layer a slow request is spending it in.</li>
+    <li>Measure a view's cost with query counts, a timing middleware and the debug toolbar before changing code.</li>
+    <li>Remove N+1 queries with <code>select_related</code>, <code>prefetch_related</code> and filtered annotations.</li>
+    <li>Choose a composite or partial index from a real query pattern, and confirm the planner uses it.</li>
+    <li>Cache a template fragment with a version key that invalidates on every write, and explain why <code>cache_page</code> cannot do that.</li>
+    <li>Enforce the result with <code>django_assert_max_num_queries</code> and explain when an async view helps and when it does not.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 12 complete: CampusHub v1.2 passes <code>pytest</code> and <code>check --deploy</code>.</li>
+    <li>A seed database with at least 50 courses and 200 enrolments, so query counts and timings mean something: <code>python manage.py seed_catalog --courses 50</code>.</li>
+    <li>Optional but recommended: <code>python -m pip install django-debug-toolbar</code>, and Redis for the final caching step (<code>docker run -p 6379:6379 redis:7-alpine</code>). The chapter works with the local-memory cache if you skip Redis.</li>
+  </ul>
+</section>
+
+<h2>Latency is a budget</h2>
+
+<p>A request has a cost measured in milliseconds, and the user experience has a threshold. Around 100 ms feels instant, 300 ms feels responsive, one second interrupts the thought, and three seconds is an abandoned form. Pick a <strong>p95</strong> — the value 95% of requests come in under — because averages hide the tail that users actually remember. CampusHub's target for this release is <strong>p95 under 120 ms of server time</strong> on the course list and the student dashboard, excluding network.</p>
+
+<p>That budget is spent in a few places, and you cannot choose the right fix until you know which one you are paying. In rough order of cost on a small app:</p>
+
+<table>
+  <thead><tr><th>Layer</th><th>Typical cost</th><th>What fixing it looks like</th></tr></thead>
+  <tbody>
+    <tr><td>Python and template rendering</td><td>1–5 ms</td><td>Less work per row; no database calls inside loops</td></tr>
+    <tr><td>Local memory cache</td><td>&lt; 1 ms</td><td><code>LocMemCache</code> in development, Redis across processes</td></tr>
+    <tr><td>Redis round trip</td><td>0.2–2 ms</td><td>One key per fragment, not one per row</td></tr>
+    <tr><td>Database query (indexed)</td><td>0.5–5 ms</td><td>Correct index, fewer rows, fewer round trips</td></tr>
+    <tr><td>Database query (unindexed scan)</td><td>20–500 ms</td><td>An index, or a query that does not need the scan</td></tr>
+    <tr><td>Network to a third party</td><td>50–2000 ms</td><td>Never in the request cycle (Chapter 15)</td></tr>
+  </tbody>
+</table>
+
+<p>Two consequences follow. First, the number of database round trips dominates almost everything else at this scale, which is why the query count is the metric you can enforce in tests. Second, caching in front of a broken query just makes the first request slow and every subsequent request wrong in a new way, so fix the queries first, then cache.</p>
+
+<h2>Measure before you change anything</h2>
+
+<p>Guessing which line is slow produces superstition. You have three instruments, and they answer different questions.</p>
+
+<p><strong>The debug toolbar</strong> answers "what did this page do?" It lists every query, the time spent, and the duplicates. Install it in development only:</p>
+
+<div class="code" data-file="campus_hub/settings/local.py" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS += ["debug_toolbar"]
+
+MIDDLEWARE.insert(0, "debug_toolbar.middleware.DebugToolbarMiddleware")
+
+INTERNAL_IPS = ["127.0.0.1"]
+</code></pre>
+</div>
+
+<div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.conf import settings
+from django.urls import include, path
+
+urlpatterns = [
+    # ... your existing patterns ...
+]
+
+if settings.DEBUG:
+    import debug_toolbar
+
+    urlpatterns += [path("__debug__/", include(debug_toolbar.urls))]
+</code></pre>
+</div>
+
+<p><strong>A timing middleware</strong> answers "which requests are slow in aggregate?" It adds no dependency and it is the thing you keep in production, because the toolbar cannot follow you there:</p>
+
+<div class="code" data-file="campus_hub/middleware.py" data-lang="python">
+<pre><code class="language-python">import logging
+import time
+
+logger = logging.getLogger("campus.performance")
+
+
+class SlowRequestMiddleware:
+    """Record server-side duration and flag anything over budget."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        started = time.perf_counter()
+        response = self.get_response(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        response["X-Response-Time-Ms"] = f"{elapsed_ms:.0f}"
+
+        if elapsed_ms > 120:
+            logger.warning(
+                "slow request path=%s method=%s ms=%d status=%s",
+                request.path,
+                request.method,
+                elapsed_ms,
+                response.status_code,
+            )
+        return response
+</code></pre>
+</div>
+
+<p><strong>Query assertions</strong> answer "did this change add a query?" They belong in tests, and they are the only instrument that prevents regressions while you sleep. pytest-django gives you a context manager:</p>
+
+<div class="code" data-file="tests/test_performance.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+
+@pytest.mark.django_db
+def test_course_list_stays_under_query_budget(client, django_assert_max_num_queries):
+    with django_assert_max_num_queries(4):
+        response = client.get(reverse("catalog:course_list"))
+    assert response.status_code == 200
+</code></pre>
+</div>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Use a maximum, not an exact count</p>
+  <p><code>django_assert_max_num_queries</code> fails when the count goes up and passes when it goes down, which is the direction you want a budget to move. An exact count breaks the day Django adds one harmless query for a new middleware, and the usual response is to edit the number — which quietly removes the protection. When the count drops, lower the budget in a separate commit.</p>
+</div>
+
+<h2>The query is the unit of cost</h2>
+
+<p>Suppose the dashboard renders a student's enrolments with the course code, the term and the department. Written the obvious way, the template reaches through three relations per row:</p>
+
+<div class="code" data-file="accounts/views.py (v1.2, N+1)" data-lang="python">
+<pre><code class="language-python">@login_required
+def dashboard(request):
+    enrollments = Enrollment.objects.filter(student=request.user).order_by("-enrolled_at")
+    return render(request, "accounts/dashboard.html", {"enrollments": enrollments})
+</code></pre>
+</div>
+
+<div class="code" data-file="accounts/templates/accounts/dashboard.html" data-lang="html">
+<pre><code class="language-html">&lt;ul&gt;
+  {% for enrollment in enrollments %}
+    &lt;li&gt;
+      {{ enrollment.course.code }} — {{ enrollment.course.title }}
+      ({{ enrollment.course.term.name }}, {{ enrollment.course.department.code }})
+    &lt;/li&gt;
+  {% endfor %}
+&lt;/ul&gt;
+</code></pre>
+</div>
+
+<p>That is one query for the enrolments, then one query per enrolment to fetch <code>course</code>, then one per course for <code>term</code> and one per course for <code>department</code>. A student with 20 enrolments causes 61 queries. This is the <strong>N+1 problem</strong>: one query to find N rows, plus N more to resolve what they point at. It is invisible at three rows and catastrophic at three hundred.</p>
+
+<figure class="figure">
+<pre class="diagram">  N+1 (61 queries)                     select_related (1 query)
+  ------------------------             -------------------------
+  SELECT enrollment ...        1       SELECT enrollment
+    JOIN course ...          20         JOIN course
+      JOIN term ...          20           JOIN term
+      JOIN department ...    20           JOIN department   ...  1
+  ------------------------             -------------------------
+  total                     61         total                     1</pre>
+  <figcaption><b>Figure 1.</b> Every <code>enrollment.course</code> access in the loop issues a query. <code>select_related</code> asks the database for the join once, before the loop begins.</figcaption>
+</figure>
+
+<p><code>select_related</code> follows foreign keys and one-to-one relations with a SQL join; use it whenever the relation is a single row. <code>prefetch_related</code> issues a second query and stitches the results in Python; use it for many-to-many and reverse foreign keys, where a join would multiply the parent rows.</p>
+
+<div class="code" data-file="accounts/views.py (v1.3, one query)" data-lang="python">
+<pre><code class="language-python">@login_required
+def dashboard(request):
+    enrollments = (
+        Enrollment.objects.filter(student=request.user)
+        .select_related("course__term", "course__department", "course__lecturer")
+        .order_by("-enrolled_at")
+    )
+    return render(request, "accounts/dashboard.html", {"enrollments": enrollments})
+</code></pre>
+</div>
+
+<p>The double underscore follows the chain: <code>course__term</code> means "join to course, then join to its term". Both joins happen in the same statement. The count drops from 61 to 1, and the template does not change at all.</p>
+
+<p>When you need only a subset of related rows — the three most recent enrolments per course, say — <code>prefetch_related</code> with a custom queryset is the tool, and <code>to_attr</code> keeps the template honest:</p>
+
+<div class="code" data-file="catalog/views.py (prefetch with a slice)" data-lang="python">
+<pre><code class="language-python">from django.db.models import Prefetch
+
+courses = Course.objects.filter(is_published=True).prefetch_related(
+    Prefetch(
+        "enrollments",
+        queryset=Enrollment.objects.filter(status="enrolled").select_related("student"),
+        to_attr="active_enrollments",
+    )
+)
+
+for course in courses:
+    print(course.code, len(course.active_enrollments))  # no extra queries
+</code></pre>
+</div>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why <code>select_related</code> is not free</p>
+  <p>A join returns the parent row once per child, so joining a reverse many-to-many multiplies rows and inflates the result set — which is why Django refuses to follow reverse relations in <code>select_related</code> and why <code>prefetch_related</code> exists. The cost model is rows transferred versus round trips: joins win for single-row relations, prefetch wins for collections. Django 5.x can also push the join into a subquery for some <code>prefetch_related</code> cases, but the rule of thumb stands: one round trip is better than N, unless the one round trip returns ten times the data.</p>
+</div>
+
+<p>Counting is the other place to look. A model property that calls <code>self.enrollments.count()</code> is a query per row, disguised as an attribute. Annotate it instead, with a filter so waiting lists are excluded in the same statement:</p>
+
+<div class="code" data-file="catalog/views.py (annotated counts)" data-lang="python">
+<pre><code class="language-python">from django.db.models import Count, Q
+
+courses = (
+    Course.objects.filter(is_published=True, term__is_active=True)
+    .select_related("department", "term", "lecturer")
+    .annotate(
+        seats_taken=Count(
+            "enrollments",
+            filter=Q(enrollments__status="enrolled"),
+        )
+    )
+    .order_by("code")
+)
+</code></pre>
+</div>
+
+<p>One query now returns the course, its relations and its seat count. On PostgreSQL the filtered aggregate becomes a <code>FILTER (WHERE …)</code> clause; on SQLite and MySQL it becomes a <code>CASE WHEN</code> inside the aggregate. Either way, the database does the counting, and the template reads <code>course.seats_taken</code>.</p>
+
+<h2>Indexes you can justify</h2>
+
+<p>An <strong>index</strong> is a sorted structure the database can search instead of reading every row. It makes reads faster and writes slower, because each insert must update the index too. You add one when you can name the query that needs it, not because indexes sound professional.</p>
+
+<p>The course list filters on <code>term</code> and <code>is_published</code>, and sorts by <code>code</code>. A composite index on the two filter columns lets the planner find the matching rows directly; the sort still needs work unless the index includes the ordering column. Put the equality column first and the range or sort column last — the <strong>leftmost prefix</strong> rule means an index on <code>(term, is_published, code)</code> also serves queries on <code>term</code> alone, but not on <code>is_published</code> alone.</p>
+
+<div class="code" data-file="catalog/models.py (Meta)" data-lang="python">
+<pre><code class="language-python">from django.db import models
+
+
+class Course(models.Model):
+    # ... fields unchanged ...
+
+    class Meta:
+        ordering = ["code"]
+        constraints = [
+            models.UniqueConstraint(fields=["term", "code"], name="unique_course_per_term"),
+        ]
+        indexes = [
+            models.Index(fields=["term", "is_published", "code"], name="course_term_pub_code_idx"),
+            models.Index(fields=["department", "term"], name="course_dept_term_idx"),
+        ]
+</code></pre>
+</div>
+
+<p>A <strong>partial index</strong> indexes only the rows a query actually wants. The dashboard asks for a student's active enrolments; dropped rows are never read by that query, so leave them out of the index:</p>
+
+<div class="code" data-file="catalog/models.py (Enrollment.Meta)" data-lang="python">
+<pre><code class="language-python">from django.db import models
+from django.db.models import Q
+
+
+class Enrollment(models.Model):
+    # ... fields unchanged ...
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["student", "course"], name="unique_enrollment"),
+        ]
+        indexes = [
+            models.Index(
+                fields=["student", "status", "enrolled_at"],
+                name="enroll_student_status_idx",
+            ),
+            models.Index(
+                fields=["course", "status"],
+                condition=Q(status="enrolled"),
+                name="enroll_active_idx",
+            ),
+        ]
+</code></pre>
+</div>
+
+<p>Generate the migration and read the SQL before you run it. <code>sqlmigrate</code> is the cheapest review you will ever do, and it is how you notice that a "small" model change rewrites a table.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --name add_course_indexes
+python manage.py sqlmigrate catalog 0008
+
+# CREATE INDEX "course_term_pub_code_idx"
+#   ON "catalog_course" ("term_id", "is_published", "code");
+# CREATE INDEX "enroll_active_idx"
+#   ON "catalog_enrollment" ("course_id", "status")
+#   WHERE "status" = 'enrolled';
+</code></pre>
+</div>
+
+<p>Then prove the planner uses it. <code>QuerySet.explain()</code> works on every backend; on PostgreSQL, <code>analyze=True</code> actually executes the query and reports real timings:</p>
+
+<div class="code" data-file="python manage.py shell" data-lang="python">
+<pre><code class="language-python">from catalog.models import Course
+
+qs = Course.objects.filter(term__is_active=True, is_published=True).order_by("code")
+print(qs.explain())
+
+# SQLite, before the index:
+# SCAN catalog_course
+# USE TEMP B-TREE FOR ORDER BY
+#
+# SQLite, after:
+# SEARCH catalog_course USING INDEX course_term_pub_code_idx (is_published=? AND term_id=?)
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">Adding an index in a migration locks the table</p>
+  <p>On PostgreSQL, <code>CREATE INDEX</code> takes an exclusive lock and blocks writes for the duration; on a large table that is an outage. The fix is <code>AddIndexConcurrently</code> from <code>django.contrib.postgres.operations</code>, which requires <code>atomic = False</code> on the migration and cannot run inside a transaction. If you see <code>CREATE INDEX</code> on a table with millions of rows during a deploy, stop and rewrite the migration. Chapter 18 covers the expand/contract pattern that makes these changes safe.</p>
+</div>
+
+<h2>Read fewer bytes</h2>
+
+<p>Three smaller tools sit between "fix the joins" and "cache everything". Each has a cost you should be able to state.</p>
+
+<p><code>only()</code> and <code>defer()</code> control which columns are fetched. Use <code>only()</code> when a list view needs four fields out of twenty; use <code>defer()</code> when a table has a large text column you rarely render. Deferring a field that the code then accesses is worse than not deferring at all: Django issues an extra query per row to load it.</p>
+
+<div class="code" data-file="catalog/views.py (narrow rows)" data-lang="python">
+<pre><code class="language-python">courses = (
+    Course.objects.filter(is_published=True)
+    .only("id", "code", "title", "slug", "capacity")
+    .order_by("code")
+)
+</code></pre>
+</div>
+
+<p><code>values_list(flat=True)</code> returns tuples instead of model instances, which skips instance construction entirely. Use it for id lists and counts, not for anything a template will touch:</p>
+
+<div class="code" data-file="catalog/views.py (ids only)" data-lang="python">
+<pre><code class="language-python">published_ids = list(
+    Course.objects.filter(is_published=True).values_list("id", flat=True)
+)
+</code></pre>
+</div>
+
+<p>Pagination limits both the rows fetched and the rows rendered. Twelve courses per page is Chapter 8's decision; from a performance standpoint the important part is that the database does the slicing, not Python. <code>Paginator</code> issues a <code>COUNT(*)</code> plus one <code>LIMIT/OFFSET</code> query — two queries regardless of catalogue size.</p>
+
+<p>For a large export, <code>iterator()</code> streams rows instead of materialising the whole queryset, at the cost of holding a database cursor open:</p>
+
+<div class="code" data-file="catalog/management/commands/export_enrollments.py" data-lang="python">
+<pre><code class="language-python">import csv
+
+from django.core.management.base import BaseCommand
+
+from catalog.models import Enrollment
+
+
+class Command(BaseCommand):
+    help = "Stream every enrolment to CSV without loading the table into memory."
+
+    def add_arguments(self, parser):
+        parser.add_argument("output", type=str)
+
+    def handle(self, *args, **options):
+        with open(options["output"], "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_email", "course_code", "status", "enrolled_at"])
+            rows = (
+                Enrollment.objects.select_related("student", "course")
+                .order_by("pk")
+                .iterator(chunk_size=2000)
+            )
+            for enrollment in rows:
+                writer.writerow(
+                    [
+                        enrollment.student.email,
+                        enrollment.course.code,
+                        enrollment.status,
+                        enrollment.enrolled_at.isoformat(),
+                    ]
+                )
+</code></pre>
+</div>
+
+<p><code>chunk_size</code> controls how many rows Django fetches from the cursor at a time; it is a memory ceiling, not a page size. Do not call <code>len()</code> on an iterator, and do not use it when the result is going to be rendered in a template that iterates twice.</p>
+
+<h2>Caching at four levels</h2>
+
+<p>Caching trades freshness for speed, and the only hard part is deciding what may be stale and for how long. Django gives you four levels, and they differ in how precisely you can invalidate them.</p>
+
+<table>
+  <thead><tr><th>Level</th><th>API</th><th>Invalidation</th><th>Use for</th></tr></thead>
+  <tbody>
+    <tr><td>Whole site</td><td><code>UpdateCacheMiddleware</code>, <code>FetchFromCacheMiddleware</code></td><td>Timeout only</td><td>Rarely; static marketing pages</td></tr>
+    <tr><td>Per view</td><td><code>@cache_page(60 * 5)</code></td><td>Timeout only, or a new URL</td><td>Anonymous, read-only pages</td></tr>
+    <tr><td>Template fragment</td><td><code>{% cache 300 key version %}</code></td><td>Version argument</td><td>Expensive partials in an otherwise dynamic page</td></tr>
+    <tr><td>Low level</td><td><code>cache.get</code>, <code>set</code>, <code>get_or_set</code></td><td>Explicit keys</td><td>Computed values, API responses, counters</td></tr>
+  </tbody>
+</table>
+
+<p><code>@cache_page</code> is the tempting one and the wrong one for CampusHub. It caches the entire response — including a page that says "Signed in as Ada" — and it has no invalidation hook: when a lecturer edits a course, the old page stays until the timeout expires. If you use it at all, use it on a URL that is the same for every visitor and accept the staleness.</p>
+
+<p>The fragment cache is the right level here: the course list is expensive and shared, while the header and the enrolment button are personal and cheap. Django's <code>{% cache %}</code> tag takes a timeout, a fragment name, and any number of vary arguments. The vary arguments become part of the key, which is how you invalidate without deleting anything:</p>
+
+<div class="code" data-file="templates/catalog/_course_list.html" data-lang="html">
+<pre><code class="language-html">{% load cache %}
+
+{% cache 300 course_list cache_version %}
+  &lt;ul class="course-list"&gt;
+    {% for course in courses %}
+      &lt;li&gt;
+        &lt;a href="{{ course.get_absolute_url }}"&gt;{{ course.code }} — {{ course.title }}&lt;/a&gt;
+        &lt;span class="seats"&gt;{{ course.seats_taken }} / {{ course.capacity }} enrolled&lt;/span&gt;
+      &lt;/li&gt;
+    {% endfor %}
+  &lt;/ul&gt;
+{% endcache %}
+</code></pre>
+</div>
+
+<p><code>cache_version</code> is an integer held in the cache. Every write to a course, term, department or enrolment increments it, so the next render composes a new key and the old entry expires on its own schedule. That is invalidation with one key instead of a thousand deletes, and it cannot leave a stale entry behind:</p>
+
+<div class="code" data-file="catalog/signals.py" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db.models.signals import post_delete, post_save
+
+from .models import Course, Department, Enrollment, Term
+
+CATALOG_VERSION_KEY = "catalog:version"
+WATCHED_MODELS = (Course, Department, Term, Enrollment)
+
+
+def bump_catalog_version(**kwargs):
+    """Move every cached fragment to a new key after any catalogue write."""
+    try:
+        cache.incr(CATALOG_VERSION_KEY)
+    except ValueError:
+        # Local-memory backends raise instead of creating the key.
+        cache.set(CATALOG_VERSION_KEY, 1, None)
+
+
+for model in WATCHED_MODELS:
+    post_save.connect(
+        bump_catalog_version,
+        sender=model,
+        dispatch_uid=f"catalog-version-save-{model.__name__}",
+    )
+    post_delete.connect(
+        bump_catalog_version,
+        sender=model,
+        dispatch_uid=f"catalog-version-delete-{model.__name__}",
+    )
+</code></pre>
+</div>
+
+<p>Connect the module in the app config so it loads once at startup. <code>dispatch_uid</code> prevents duplicate connections when the autoreloader imports the module twice:</p>
+
+<div class="code" data-file="catalog/apps.py" data-lang="python">
+<pre><code class="language-python">from django.apps import AppConfig
+
+
+class CatalogConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "catalog"
+
+    def ready(self):
+        from . import signals  # noqa: F401  (registers the receivers)
+</code></pre>
+</div>
+
+<p>The view passes the current version into the template context, and reads it with <code>get_or_set</code> so the key exists on a cold cache:</p>
+
+<div class="code" data-file="catalog/views.py (course list, cached fragment)" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db.models import Count, Q
+from django.shortcuts import render
+
+from .models import Course
+
+
+def course_list(request):
+    courses = (
+        Course.objects.filter(is_published=True, term__is_active=True)
+        .select_related("department", "term", "lecturer")
+        .annotate(seats_taken=Count("enrollments", filter=Q(enrollments__status="enrolled")))
+        .order_by("code")
+    )
+    return render(
+        request,
+        "catalog/course_list.html",
+        {
+            "courses": courses,
+            "cache_version": cache.get_or_set("catalog:version", 1, None),
+        },
+    )
+</code></pre>
+</div>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why the version key beats deleting keys</p>
+  <p>Deleting cache entries requires knowing every key you ever wrote, including the ones produced by different fragment arguments and different users; miss one and it serves stale data forever. A version key makes the key space a function of the version, so a single increment orphans the entire previous generation, which then expires by timeout. This is the same idea as a cache-busting query string in a static asset pipeline, and it is what <code>ManifestStaticFilesStorage</code> does with file hashes. The cost is memory for the orphaned generation, and that cost is bounded by the timeout.</p>
+</div>
+
+<p>Two details decide whether the cache is correct. First, a fragment must not contain per-user data: the key has no user in it, so the first visitor's name would be served to everyone. Second, invalidation must fire in the same transaction that changes the data — a signal inside <code>transaction.atomic</code> runs before the commit, so a rollback leaves you with a new version and unchanged data. That direction is safe (a cache miss, not stale data); the dangerous direction is bumping before a write that then fails, which is why the signal is on <code>post_save</code> rather than in <code>pre_save</code>.</p>
+
+<p>For values you compute yourself, <code>get_or_set</code> is the whole API you need:</p>
+
+<div class="code" data-file="catalog/services.py" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db.models import Count
+
+from .models import Course
+
+
+def active_course_count() -> int:
+    def compute() -> int:
+        return Course.objects.filter(is_published=True, term__is_active=True).count()
+
+    return cache.get_or_set("catalog:active_count", compute, 300)
+</code></pre>
+</div>
+
+<p>Setting <code>CACHES</code> to Redis makes the cache shared across worker processes; the default local-memory cache is per process, so two Gunicorn workers can disagree and a restart empties it:</p>
+
+<div class="code" data-file="campus_hub/settings/base.py" data-lang="python">
+<pre><code class="language-python">import environ
+
+env = environ.Env()
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": env("REDIS_URL", default="redis://127.0.0.1:6379/1"),
+        "TIMEOUT": 300,
+    }
+}
+</code></pre>
+</div>
+
+<p>Django 5.2 ships the Redis backend in core, so the only extra package is the client: <code>python -m pip install "redis&gt;=5"</code>. In tests, override it with <code>LocMemCache</code> so the suite does not need a server: <code>@override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})</code>.</p>
+
+<h2>Async views: what they fix</h2>
+
+<p>An async view lets one worker process handle other requests while it waits for I/O. It does not make a query faster, does not use more CPU, and does not help a page whose time is spent in the database. It helps when a request spends most of its time <em>waiting</em> — for an upstream API, a slow third-party call, or many small independent requests.</p>
+
+<div class="code" data-file="catalog/views.py (async view)" data-lang="python">
+<pre><code class="language-python">from django.http import JsonResponse
+
+from .models import Course
+
+
+async def course_stats(request):
+    total = await Course.objects.acount()
+    published = await Course.objects.filter(is_published=True).acount()
+    return JsonResponse({"total": total, "published": published})
+</code></pre>
+</div>
+
+<p>Django 5.2 provides async ORM methods — <code>acount</code>, <code>aget</code>, <code>alist</code>, <code>acreate</code>, <code>aupdate</code> — that run the query in a thread pool and return control to the event loop while waiting. Calling the synchronous ORM from an async view is the mistake to avoid: <code>Course.objects.count()</code> inside <code>async def</code> raises <code>SynchronousOnlyOperation</code> unless you wrap it in <code>sync_to_async</code>, and doing that badly blocks the loop that async was supposed to free.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Do not reach for async to fix a query count</p>
+  <p>CampusHub's course list is 3 ms of database work and 1 ms of template rendering. Making the view async would move it between workers, not make it shorter, and you would trade the debug toolbar's synchronous profiling for a harder debugging story. Use async when you have measured that the request is waiting, not working — typically an integration with a slow external service, which Chapter 15 moves out of the request cycle entirely.</p>
+</div>
+
+<h2>Enforce the budget</h2>
+
+<p>A performance improvement that is not tested is a temporary improvement. Two things go in CI: query budgets per critical view, and a threshold on the timing middleware so regressions appear in the logs before a user reports them.</p>
+
+<div class="code" data-file="tests/test_performance.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+
+@pytest.mark.django_db
+def test_course_list_query_budget(client, django_assert_max_num_queries):
+    with django_assert_max_num_queries(4):
+        response = client.get(reverse("catalog:course_list"))
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_dashboard_query_budget(client, student, django_assert_max_num_queries):
+    client.force_login(student)
+    with django_assert_max_num_queries(2):
+        response = client.get(reverse("accounts:dashboard"))
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_fragment_cache_invalidates_on_save(client, course, django_assert_max_num_queries):
+    client.get(reverse("catalog:course_list"))  # prime the fragment
+    with django_assert_max_num_queries(1):
+        client.get(reverse("catalog:course_list"))  # served from cache
+
+    course.title = "Renamed course"
+    course.save(update_fields=["title"])
+
+    with django_assert_max_num_queries(4):
+        response = client.get(reverse("catalog:course_list"))
+    assert b"Renamed course" in response.content
+</code></pre>
+</div>
+
+<p>The third test is the one people forget, and it is the only one that proves the cache is not lying. It also documents the budget for the cached path as one query, which is what a hit costs when the page still needs a session lookup.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">What CI can and cannot enforce</p>
+  <p>Query counts are deterministic, so the test suite owns them. Wall-clock latency is not: a shared CI runner will produce a 300 ms p95 on a Tuesday and 90 ms on a Wednesday with identical code. Set the p95 target as an operational budget measured in staging or with a load tool, alert on it, and keep only query counts and cache-hit assertions in the commit gate. A timing assertion in CI is a flaky test that teaches people to ignore red builds.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>This detail view is correct and slow. Count the queries for a course with 40 enrolments, then fix it without changing the template.</p>
+  <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">def course_detail(request, slug):
+    course = get_object_or_404(Course, slug=slug)
+    enrollments = course.enrollments.filter(status="enrolled")
+    seats_left = course.capacity - course.enrollments.filter(status="enrolled").count()
+    return render(
+        request,
+        "catalog/course_detail.html",
+        {"course": course, "enrollments": enrollments, "seats_left": seats_left},
+    )
+</code></pre>
+  </div>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Three queries before the template runs: fetch the course, fetch the enrolments, count them again. The template then touches <code>enrollment.student</code> for each row, which adds 40. Total 43. Fetch the course with its relations, count once with an annotation, and prefetch the students:</p>
+    <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.db.models import Count, Prefetch, Q
+
+from .models import Course, Enrollment
+
+
+def course_detail(request, slug):
+    course = get_object_or_404(
+        Course.objects.select_related("term", "department", "lecturer").annotate(
+            seats_taken=Count("enrollments", filter=Q(enrollments__status="enrolled"))
+        ),
+        slug=slug,
+    )
+    enrollments = Enrollment.objects.filter(course=course, status="enrolled").select_related(
+        "student"
+    )
+    return render(
+        request,
+        "catalog/course_detail.html",
+        {
+            "course": course,
+            "enrollments": enrollments,
+            "seats_left": course.capacity - course.seats_taken,
+        },
+    )
+</code></pre>
+    </div>
+    <p>Two queries, and the template reads <code>course.seats_taken</code> instead of counting. Note that the count and the list are separate queries, which can disagree under concurrent enrolment; if that matters, take a row lock as in Chapter 6 or compute both from one queryset.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="13">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A template loops over 50 enrolments and renders <code>{{ enrollment.student.email }}</code>. The view fetched only the enrolments. How many queries run?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">1</button>
+      <button type="button" class="quiz__opt" data-opt="b">2</button>
+      <button type="button" class="quiz__opt" data-opt="c">51</button>
+      <button type="button" class="quiz__opt" data-opt="d">50</button>
+    </div>
+    <p class="quiz__explain">One for the enrolment list, then one per row to resolve the foreign key — the N+1 pattern. <code>select_related("student")</code> on the queryset makes it one query total. If the relation were many-to-many, <code>prefetch_related</code> would make it two.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Why is a composite index on <code>(term, is_published, code)</code> the right shape for a list filtered by term and published state and ordered by code?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Because more columns in an index always make it faster</button>
+      <button type="button" class="quiz__opt" data-opt="b">Equality predicates come first and the sort column last, so one index serves filtering and ordering</button>
+      <button type="button" class="quiz__opt" data-opt="c">Because indexes on single columns are not supported</button>
+      <button type="button" class="quiz__opt" data-opt="d">Because the database chooses indexes automatically</button>
+    </div>
+    <p class="quiz__explain">The leftmost-prefix rule means the index can be used for <code>term</code> alone or <code>term + is_published</code>, and placing <code>code</code> last matches the requested order so the planner can skip a separate sort. Wide indexes cost write time and space, so shape matters more than count.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> What can <code>@cache_page(60 * 5)</code> not do that a versioned template fragment can?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Store the response in Redis</button>
+      <button type="button" class="quiz__opt" data-opt="b">Compress the response</button>
+      <button type="button" class="quiz__opt" data-opt="c">Cache for more than a minute</button>
+      <button type="button" class="quiz__opt" data-opt="d">Invalidate a specific cached page when the underlying data changes</button>
+    </div>
+    <p class="quiz__explain"><code>cache_page</code> keys on the URL and has no invalidation hook, so a changed course stays stale until the timeout. The fragment tag takes a version argument that becomes part of the key, so incrementing the version orphans the old entry immediately.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> When does an async Django view actually improve throughput?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">When the request spends most of its time waiting on I/O, so one worker can serve others meanwhile</button>
+      <button type="button" class="quiz__opt" data-opt="b">Whenever the view contains database queries</button>
+      <button type="button" class="quiz__opt" data-opt="c">When the view does heavy CPU work such as image resizing</button>
+      <button type="button" class="quiz__opt" data-opt="d">Always — async is faster than sync in Django</button>
+    </div>
+    <p class="quiz__explain">Async concurrency helps when a worker is idle waiting; it does not reduce query time or add CPU. CPU-bound work still needs separate processes, and the synchronous ORM inside an async view raises <code>SynchronousOnlyOperation</code> unless you use the async methods or <code>sync_to_async</code>.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Load the course list with the debug toolbar open and record the query count and total SQL time. Then add <code>select_related("department", "term")</code> and record both again. Write the before/after numbers in <code>docs/performance.md</code>; a performance claim without a measurement is a rumour.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>The course detail page lists enrolled students and a seat count. Profile it with 40 enrolments, then reduce it to two queries using an annotated count and a scoped enrolment queryset. Add a <code>django_assert_max_num_queries(2)</code> test that fails if anyone reintroduces the loop. Then decide whether the two queries can disagree about the seat count, and write one sentence about what you would do if they could.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Add a cache stampede guard: when a fragment expires under load, one request should compute it while the others wait or serve slightly stale data. Implement it with <code>cache.add()</code> as a short-lived lock, measure the difference with 20 concurrent requests, and document the failure mode when the process holding the lock crashes before releasing it. Put the result in your README — this is the kind of trade-off an interviewer will ask you to defend.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.3</h2>
+  <p class="build__tag">campus_hub → catalog/models.py, catalog/signals.py, catalog/apps.py, catalog/views.py, templates/catalog/_course_list.html, accounts/views.py, campus_hub/middleware.py, tests/test_performance.py, docs/performance.md</p>
+
+  <p>Each step has a measurable before and after. Do them in order, because caching a page with an N+1 query hides the query rather than removing it.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Performance release</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Add the indexes and read the SQL</p>
+      <p>Add the two <code>Meta.indexes</code> blocks from this chapter to <code>course</code> and <code>Enrollment</code>. Then generate and inspect the migration before applying it. The migration number below (<code>0008</code>) is illustrative — use the name <code>makemigrations</code> actually prints.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --name add_course_indexes
+python manage.py sqlmigrate catalog 0008
+python manage.py migrate
+
+python manage.py shell -c "
+from catalog.models import Course
+print(Course.objects.filter(term__is_active=True, is_published=True).order_by('code').explain())
+"
+</code></pre>
+      </div>
+      <p>Expect the plan to name <code>course_term_pub_code_idx</code> instead of <code>SCAN catalog_course</code>. If it does not, the query shape and the index column order disagree — fix one of them, do not add another index.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Fix the dashboard's N+1</p>
+      <p>Replace the dashboard view. The template does not change.</p>
+      <div class="code" data-file="accounts/views.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth.decorators import login_required
+from django.shortcuts import render
+
+from catalog.models import Enrollment
+
+
+@login_required
+def dashboard(request):
+    enrollments = (
+        Enrollment.objects.filter(student=request.user)
+        .select_related("course__term", "course__department", "course__lecturer")
+        .order_by("-enrolled_at")
+    )
+    return render(request, "accounts/dashboard.html", {"enrollments": enrollments})
+</code></pre>
+      </div>
+      <p>Verify with the toolbar: a student with 12 enrolments should now show 1 query for the page's data instead of 37.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Cache the course list fragment</p>
+      <p>Create the partial, include it from <code>course_list.html</code> in place of the existing list markup, and pass the version from the view.</p>
+      <div class="code" data-file="templates/catalog/_course_list.html" data-lang="html">
+<pre><code class="language-html">{% load cache %}
+
+{% cache 300 course_list cache_version %}
+  &lt;ul class="course-list"&gt;
+    {% for course in courses %}
+      &lt;li&gt;
+        &lt;a href="{{ course.get_absolute_url }}"&gt;{{ course.code }} — {{ course.title }}&lt;/a&gt;
+        &lt;span class="seats"&gt;{{ course.seats_taken }} / {{ course.capacity }} enrolled&lt;/span&gt;
+      &lt;/li&gt;
+    {% endfor %}
+  &lt;/ul&gt;
+{% endcache %}
+</code></pre>
+      </div>
+      <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db.models import Count, Q
+from django.shortcuts import render
+
+from .models import Course
+
+
+def course_list(request):
+    courses = (
+        Course.objects.filter(is_published=True, term__is_active=True)
+        .select_related("department", "term", "lecturer")
+        .annotate(seats_taken=Count("enrollments", filter=Q(enrollments__status="enrolled")))
+        .order_by("code")
+    )
+    return render(
+        request,
+        "catalog/course_list.html",
+        {
+            "courses": courses,
+            "cache_version": cache.get_or_set("catalog:version", 1, None),
+        },
+    )
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Wire invalidation</p>
+      <p>Add the signals module and connect it in <code>apps.py</code> exactly as shown earlier. Then confirm <code>INSTALLED_APPS</code> references the config class (<code>"catalog.apps.CatalogConfig"</code>) or that Django's default app config discovery finds it; if your <code>INSTALLED_APPS</code> says <code>"catalog"</code>, Django 5.2 picks up the single <code>AppConfig</code> automatically.</p>
+      <div class="code" data-file="catalog/signals.py" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db.models.signals import post_delete, post_save
+
+from .models import Course, Department, Enrollment, Term
+
+CATALOG_VERSION_KEY = "catalog:version"
+WATCHED_MODELS = (Course, Department, Term, Enrollment)
+
+
+def bump_catalog_version(**kwargs):
+    try:
+        cache.incr(CATALOG_VERSION_KEY)
+    except ValueError:
+        cache.set(CATALOG_VERSION_KEY, 1, None)
+
+
+for model in WATCHED_MODELS:
+    post_save.connect(
+        bump_catalog_version,
+        sender=model,
+        dispatch_uid=f"catalog-version-save-{model.__name__}",
+    )
+    post_delete.connect(
+        bump_catalog_version,
+        sender=model,
+        dispatch_uid=f"catalog-version-delete-{model.__name__}",
+    )
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Add the timing middleware</p>
+      <p>Add <code>campus_hub/middleware.py</code>, register it near the top of <code>MIDDLEWARE</code> in the base settings, and add a <code>campus.performance</code> logger so the warnings are visible.</p>
+      <div class="code" data-file="campus_hub/settings/base.py" data-lang="python">
+<pre><code class="language-python">MIDDLEWARE = [
+    "campus_hub.middleware.SlowRequestMiddleware",
+    "django.middleware.security.SecurityMiddleware",
+    # ... the rest unchanged ...
+]
+
+LOGGING["loggers"]["campus.performance"] = {
+    "handlers": ["console"],
+    "level": "INFO",
+    "propagate": False,
+}
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">6</span> Lock the budget in tests and commit</p>
+      <p>Add <code>tests/test_performance.py</code> with the three tests from this chapter. Run them, then write the budget you now enforce into <code>docs/performance.md</code>: view, query ceiling, p95 target, and the date measured.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest tests/test_performance.py -q
+git add -A
+git commit -m "ch13: index course list, remove N+1, cache fragment with versioned invalidation, query budgets"
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v1.3:</strong></p>
+  <ul>
+    <li><code>pytest</code> is green, including the three budget tests.</li>
+    <li>The course list plan names the composite index; the dashboard is one query for its data.</li>
+    <li>A second request to the course list costs fewer queries than the first, and editing a course changes the page immediately.</li>
+    <li><code>docs/performance.md</code> records before/after numbers and the enforced ceilings.</li>
+    <li>No template renders a per-user value inside the cached fragment.</li>
+  </ul>
+
+  <p>Chapter 14 exposes this data through an API. The query lessons transfer directly: a serializer that walks relations is the N+1 problem with a JSON content type.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/optimization/">Django docs — Database access optimization</a> — the canonical list of what to check, in order.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/cache/">Django docs — Django's cache framework</a> — every level, with the key-composition rules.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/querysets/#explain">Django docs — <code>QuerySet.explain()</code></a> — how to read a plan on each backend.</li>
+    <li><a href="https://www.postgresql.org/docs/current/using-explain.html">PostgreSQL — Using EXPLAIN</a> — the skill behind every index decision you will make.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/async/">Django docs — Asynchronous support</a> — what is actually async-safe, and why the ORM is not by default.</li>
+    <li><a href="https://github.com/jazzband/django-debug-toolbar">django-debug-toolbar</a> — the panels worth learning: SQL, time, cache, templates.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="13-performance-and-caching">Mark chapter complete</button>
+</footer>

@@ -1,0 +1,903 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 3 · Interaction <span class="dot"></span> <span>Week 9</span></p>
+  <h1>Auth, users &amp; permissions</h1>
+  <p class="lede">"Who is this?" and "are they allowed to do that?" are different questions, and confusing them is how applications leak other people's data. This chapter replaces CampusHub's placeholder user with a real custom model, builds signup, login and password reset on Django's authentication system, and closes the authorisation hole left open in Chapter 8 — on purpose, so you can see exactly what the fix protects.</p>
+  <ul class="meta-row">
+    <li>Chapter 09</li>
+    <li>Intermediate</li>
+    <li>120 minutes</li>
+    <li>CampusHub v0.9</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Separate identification, authentication and authorisation, and say which Django component handles each.</li>
+    <li>Explain why <code>AUTH_USER_MODEL</code> must be set before the first migration, and perform the swap on a development database without corrupting migration history.</li>
+    <li>Choose between <code>AbstractUser</code> and <code>AbstractBaseUser</code> for a given requirement.</li>
+    <li>Wire signup, login, logout and a four-step password reset flow using Django's built-in views and the console email backend.</li>
+    <li>Enforce authorisation at three levels: role, permission and object ownership — and choose between a 403 and a 404 deliberately.</li>
+    <li>Explain what <code>login()</code> writes into the session and why the key is cycled.</li>
+    <li>Harden session and password settings for production and justify each flag.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>CampusHub v0.8 is running with slugs, the <code>catalog:</code> namespace and CBVs.</li>
+    <li>You have a superuser account created with <code>createsuperuser</code> in Chapter 4.</li>
+    <li>Nothing to install: <code>django.contrib.auth</code> and <code>django.contrib.sessions</code> are already in <code>INSTALLED_APPS</code>.</li>
+    <li><strong>Read the warning before you run anything.</strong> This chapter deletes your development database. That is the lesson, not an accident.</li>
+  </ul>
+</section>
+
+<h2>Three questions, three systems</h2>
+
+<p>Every access-control decision in a web application decomposes into three questions, and production bugs cluster where developers conflate them.</p>
+
+<ul>
+  <li><strong>Identification</strong> — who claims to be making this request? A username, an email, an OAuth subject. Django stores the answer on <code>request.user</code>, set by <code>AuthenticationMiddleware</code> from the session cookie.</li>
+  <li><strong>Authentication</strong> — can we prove the claim? A password checked against a hash, a token signature, a one-time code. <code>django.contrib.auth.authenticate()</code> is the entry point; <code>login()</code> records the result.</li>
+  <li><strong>Authorisation</strong> — is this identity permitted to perform this action on this object? Roles, permissions, ownership. Django gives you model-level permissions; object-level checks are code you write.</li>
+</ul>
+
+<p>The distinction matters because the failures look different. Broken authentication lets an attacker become someone else. Broken authorisation lets a legitimate user read or modify someone else's data with their own valid session — no password needed. The second is far more common, and it is the one CampusHub currently has.</p>
+
+<figure class="figure">
+<pre class="diagram">request ──▶ SessionMiddleware ──▶ AuthenticationMiddleware
+                                        │  reads session cookie
+                                        │  loads the user (lazily)
+                                        ▼
+                                  request.user  ──▶ view ──▶ permission check
+                                        │
+                     AnonymousUser ◀────┴────▶ User instance
+                     is_authenticated=False      is_authenticated=True</pre>
+  <figcaption><b>Figure 1.</b> Authentication answers "who"; it never answers "may they". A view that checks only <code>is_authenticated</code> has authorised every account in the database.</figcaption>
+</figure>
+
+<h2>What <code>django.contrib.auth</code> actually provides</h2>
+
+<p>The app is smaller than its reputation. It creates five tables and a set of views, forms and decorators on top of them.</p>
+
+<table>
+  <thead>
+    <tr><th>Table</th><th>Holds</th><th>Why you care</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>auth_user</code> (or <code>accounts_user</code>)</td><td>Username, password hash, email, flags, plus your fields</td><td>The identity record</td></tr>
+    <tr><td><code>auth_group</code></td><td>Named collections of permissions</td><td>"Lecturers" as a reusable role</td></tr>
+    <tr><td><code>auth_permission</code></td><td><code>add_course</code>, <code>change_course</code>, <code>delete_course</code>, <code>view_course</code> per model</td><td>Created automatically after every <code>migrate</code></td></tr>
+    <tr><td><code>auth_user_groups</code>, <code>auth_user_user_permissions</code></td><td>Membership and direct grants</td><td>Many-to-many joins</td></tr>
+    <tr><td><code>django_session</code></td><td>Session key, serialised data, expiry</td><td>How a cookie becomes a user</td></tr>
+  </tbody>
+</table>
+
+<p>Two objects on <code>request</code> do most of the work. <code>request.user</code> is either a <code>User</code> instance or <code>AnonymousUser</code>, and <code>request.user.is_authenticated</code> is the only check that is always safe — it exists on both, unlike <code>request.user.role</code>. <code>request.session</code> is a dict-like object persisted server-side and keyed by a cookie.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">What <code>login()</code> writes</p>
+  <p>Calling <code>login(request, user)</code> stores three keys in the session: <code>_auth_user_id</code> (the primary key as a string), <code>_auth_user_backend</code> (the dotted path of the backend that authenticated them, so logout and permissions stay consistent when you add LDAP or OAuth) and <code>_auth_user_hash</code> (a hash derived from the password). Then it calls <code>request.session.cycle_key()</code>, which issues a new session ID while preserving the data. That last step defeats <strong>session fixation</strong>: an attacker who planted a known session cookie before login finds it worthless afterwards. Because the hash is derived from the password, changing your password invalidates every other session for that account — which is why the password-reset flow logs other devices out.</p>
+</div>
+
+<h2>Why a custom user model on day one</h2>
+
+<p>Django's default <code>User</code> has a username, an email, a first and last name, and flags. The moment you need a role, a display name, a tenant, a phone number or an email-based login, you have three options, and two of them are worse than they look.</p>
+
+<ol>
+  <li><strong>Add a <code>Profile</code> model with a one-to-one field.</strong> Works, but every query that needs the role joins another table, and "which model is the user?" becomes ambiguous in code, tests and the admin.</li>
+  <li><strong>Subclass the default user with multi-table inheritance.</strong> The row is split across two tables; every authentication query pays for the join, and the admin shows two pages for one person.</li>
+  <li><strong>Swap in your own user model before the first migration.</strong> One table, one model, one place to add fields. This is the option Django's documentation recommends, and it is only cheap at the start.</li>
+</ol>
+
+<p>The swap is a setting: <code>AUTH_USER_MODEL = "accounts.User"</code>. From then on, no code should import <code>django.contrib.auth.models.User</code> directly. Use <code>settings.AUTH_USER_MODEL</code> in foreign keys and <code>get_user_model()</code> in Python. The string indirection exists so that a project can change its user model without a find-and-replace across every app.</p>
+
+<div class="code" data-file="Correct references to the user model" data-lang="python">
+<pre><code class="language-python"># In models: the string is resolved lazily, which also avoids circular imports.
+from django.conf import settings
+
+student = models.ForeignKey(
+    settings.AUTH_USER_MODEL,
+    on_delete=models.CASCADE,
+    related_name="enrollments",
+)
+
+# In Python code that needs the class:
+from django.contrib.auth import get_user_model
+
+User = get_user_model()
+</code></pre>
+</div>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why the migration dependency is swappable</p>
+  <p>A foreign key to the user model cannot depend on <code>auth.0001_initial</code>, because that table may not exist. Django serialises the field as <code>to=settings.AUTH_USER_MODEL</code> and adds <code>migrations.swappable_dependency(settings.AUTH_USER_MODEL)</code>, a placeholder resolved at migration time to whatever <code>AUTH_USER_MODEL</code> points at. That is why your existing <code>catalog</code> migrations keep working after the swap on a <em>fresh</em> database — and why they cannot repair an <em>existing</em> one, where the old table and its constraints are already recorded.</p>
+</div>
+
+<h2>AbstractUser or AbstractBaseUser?</h2>
+
+<p><code>AbstractUser</code> is the default user with its fields already defined: username, email, first name, last name, <code>is_staff</code>, <code>is_active</code>, <code>date_joined</code>, plus the password machinery and a working manager. Subclass it when you want all of that and a few extra columns. That describes CampusHub, and most business applications.</p>
+
+<p><code>AbstractBaseUser</code> gives you <code>password</code>, <code>last_login</code> and nothing else. You define the identifying field, the manager, and often a custom authentication backend. Choose it when the identifier is not a username — an email-only login, a phone number, a government ID — or when the default permission tables are the wrong shape. It is more code and more places to be wrong: a broken <code>USERNAME_FIELD</code> or manager produces <code>AttributeError: 'Manager' object has no attribute 'create_superuser'</code> on your first <code>createsuperuser</code>.</p>
+
+<table>
+  <thead>
+    <tr><th>Need</th><th><code>AbstractUser</code></th><th><code>AbstractBaseUser</code></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Add <code>role</code>, <code>display_name</code></td><td>Subclass, add fields</td><td>Subclass, redefine everything</td></tr>
+    <tr><td>Email as the login identifier</td><td>Set <code>USERNAME_FIELD = "email"</code>, keep username optional</td><td>The intended use case</td></tr>
+    <tr><td>Keep <code>createsuperuser</code>, the admin and permissions working</td><td>Free</td><td>Requires a custom manager and often a backend</td></tr>
+  </tbody>
+</table>
+
+<h2>Swapping the user model in CampusHub</h2>
+
+<p>This is the honest version of a step most tutorials skip. CampusHub already has <code>Enrollment.student</code> pointing at the user model and a migrated database containing rows. Changing <code>AUTH_USER_MODEL</code> now is exactly the situation Django's documentation warns about, and the error is worth seeing once so you recognise it in a real codebase.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error that stops most swaps</p>
+  <p><code>django.db.migrations.exceptions.InconsistentMigrationHistory: Migration admin.0001_initial is applied before its dependency accounts.0001_initial on database 'default'.</code> The old database recorded <code>admin.0001_initial</code> as applied when the user model lived in <code>auth</code>. Its swappable dependency now resolves to <code>accounts.0001_initial</code>, which has never run. Django refuses to continue rather than guess. On SQLite the real fix in development is to delete the database; in production you would write a manual migration that renames the table and updates the constraints, and you would test it on a copy first.</p>
+</div>
+
+<p>The order of operations matters, because two of these commands fail if run in the wrong sequence:</p>
+
+<div class="codewalk">
+  <p class="codewalk__title">Guided walkthrough</p>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">1</span> Create the app and the model</p>
+    <p>The app must exist before the setting points at it, and its <code>0001_initial</code> must exist before anything else migrates.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py startapp accounts
+</code></pre>
+    </div>
+    <div class="code" data-file="accounts/models.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+
+class User(AbstractUser):
+    class Role(models.TextChoices):
+        STUDENT = "student", "Student"
+        LECTURER = "lecturer", "Lecturer"
+        ADMIN = "admin", "Administrator"
+
+    role = models.CharField(max_length=16, choices=Role.choices, default=Role.STUDENT)
+    display_name = models.CharField(max_length=120, blank=True)
+
+    @property
+    def is_lecturer(self) -&gt; bool:
+        return self.is_superuser or self.role in {self.Role.LECTURER, self.Role.ADMIN}
+
+    def get_full_name(self) -&gt; str:
+        return self.display_name or super().get_full_name() or self.username
+
+    def __str__(self) -&gt; str:
+        return self.display_name or self.username
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">2</span> Point the project at it</p>
+    <p>Add the app, then the setting. Order in <code>INSTALLED_APPS</code> does not matter, but both must be present before you migrate.</p>
+    <div class="code" data-file="campus_hub/settings.py (changed lines only)" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "accounts",
+    "catalog",
+]
+
+AUTH_USER_MODEL = "accounts.User"
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">3</span> Delete the development database</p>
+    <p>Stop <code>runserver</code> first. On SQLite the database is one file; deleting it removes every row and every migration record, so the new history builds cleanly. Windows PowerShell uses <code>Remove-Item db.sqlite3</code>; Git Bash accepts <code>rm</code>.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">rm db.sqlite3
+python manage.py makemigrations accounts
+python manage.py migrate
+</code></pre>
+    </div>
+    <p>If <code>migrate</code> says <code>ValueError: Dependency on app with no migrations: accounts</code>, you skipped <code>makemigrations accounts</code>. If it says <code>InconsistentMigrationHistory</code>, the old database file is still there.</p>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">4</span> Rebuild your data</p>
+    <p>The seed command from Chapter 4 still works; the lecturer column arrives in the build section below.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py seed_catalog
+python manage.py createsuperuser
+python manage.py runserver
+</code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">What a real project does instead</p>
+  <p>If CampusHub had real users, step 3 would be unacceptable: deleting the database destroys accounts, enrolments and audit history. The production procedure is to create <code>accounts_user</code>, copy rows from <code>auth_user</code> preserving primary keys, repoint every foreign key, drop the old table, and then reconcile the migration table — a hand-written migration tested against a restored copy of production. It is a day of careful work with a rollback plan. That is exactly why the standard advice is: create the custom user model before your first <code>migrate</code>, when it costs five minutes.</p>
+</div>
+
+<h2>Signup, login and logout without inventing a scheme</h2>
+
+<p>Django ships form classes and views for the whole flow. You supply templates and a URLconf; the security-relevant logic stays in the framework.</p>
+
+<p>Signup extends <code>UserCreationForm</code>, which already handles password confirmation and runs Django's password validators. The critical omission in <code>fields</code> is deliberate: <strong>the role is not user-editable</strong>. If it were, anyone could register as an administrator, which is a privilege-escalation vulnerability that appears in real applications more often than you would expect.</p>
+
+<div class="code" data-file="accounts/forms.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth.forms import UserCreationForm
+
+from .models import User
+
+
+class SignUpForm(UserCreationForm):
+    class Meta(UserCreationForm.Meta):
+        model = User
+        fields = ("username", "email", "display_name")
+</code></pre>
+</div>
+
+<div class="code" data-file="accounts/views.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth import login
+from django.contrib.auth.decorators import login_required
+from django.db.models import Count, Q
+from django.shortcuts import render
+from django.urls import reverse_lazy
+from django.views.generic import CreateView
+
+from catalog.models import Course, Enrollment
+
+from .forms import SignUpForm
+
+
+class SignUpView(CreateView):
+    form_class = SignUpForm
+    template_name = "accounts/signup.html"
+    success_url = reverse_lazy("accounts:dashboard")
+
+    def form_valid(self, form):
+        response = super().form_valid(form)
+        login(self.request, self.object)
+        return response
+
+
+@login_required
+def dashboard(request):
+    if request.user.is_lecturer:
+        courses = (
+            Course.objects.filter(lecturer=request.user)
+            .select_related("term", "department")
+            .annotate(
+                enrolled_count=Count(
+                    "enrollments", filter=Q(enrollments__status="enrolled")
+                )
+            )
+        )
+        return render(request, "accounts/dashboard.html", {"courses": courses})
+
+    enrollments = Enrollment.objects.filter(student=request.user).select_related(
+        "course", "course__term"
+    )
+    return render(request, "accounts/dashboard.html", {"enrollments": enrollments})
+</code></pre>
+</div>
+
+<p>Login and logout are views you configure rather than write. Three settings define where users land:</p>
+
+<div class="code" data-file="campus_hub/settings.py (auth settings)" data-lang="python">
+<pre><code class="language-python">LOGIN_URL = "accounts:login"
+LOGIN_REDIRECT_URL = "accounts:dashboard"
+LOGOUT_REDIRECT_URL = "catalog:course_list"
+</code></pre>
+</div>
+
+<p>The <code>?next=</code> parameter is how a protected page sends a user to login and back. <code>LoginView</code> validates it before redirecting: Django only follows a <code>next</code> value that is a safe relative URL on the same host, so an attacker cannot craft <code>/accounts/login/?next=https://evil.example/</code> and turn your login page into an open redirect. Do not write your own redirect logic around this.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">Logout is a POST in Django 5</p>
+  <p><code>GET /accounts/logout/</code> now returns <code>405 Method Not Allowed</code>. Since Django 5.0, <code>LogoutView</code> only accepts POST, because a GET logout can be triggered by an image tag on any site — a trivial forced-logout attack. Your navigation must contain a form with a CSRF token, not a link:</p>
+  <div class="code" data-file="templates/base.html (nav excerpt)" data-lang="html">
+<pre><code class="language-html">&lt;form method="post" action="{% url 'accounts:logout' %}"&gt;
+  {% csrf_token %}
+  &lt;button type="submit"&gt;Sign out&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+  </div>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Make a user land on the page they originally requested after logging in, instead of always on the dashboard, without writing any view code. Then explain what happens when <code>next</code> is missing.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Pass <code>next</code> through the form and let <code>LoginView</code> read it from the POST body. If <code>next</code> is absent, the view falls back to <code>LOGIN_REDIRECT_URL</code>. That fallback is why the setting is required for a good experience, not optional polish.</p>
+    <div class="code" data-file="templates/registration/login.html (excerpt)" data-lang="html">
+<pre><code class="language-html">&lt;form method="post"&gt;
+  {% csrf_token %}
+  {{ form.as_p }}
+  &lt;input type="hidden" name="next" value="{{ next }}"&gt;
+  &lt;button type="submit"&gt;Sign in&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<h2>Authorisation: permissions, groups and ownership</h2>
+
+<p>Django creates four permissions for every model after each <code>migrate</code>: <code>add_course</code>, <code>change_course</code>, <code>delete_course</code> and <code>view_course</code>. They are rows in <code>auth_permission</code>, attached to users and groups through join tables, and checked with <code>user.has_perm("catalog.change_course")</code>. Superusers pass every check without being granted anything.</p>
+
+<p>Model-level permissions answer "may this user change courses at all". They do not answer "may this user change <em>this</em> course", which is the question that matters for a lecturer. There are three enforcement levels, and a serious application uses all three:</p>
+
+<ol>
+  <li><strong>Role gate</strong> — only lecturers reach the create page at all. Implemented as a mixin; produces a 403 for a signed-in student.</li>
+  <li><strong>Permission check</strong> — <code>PermissionRequiredMixin</code> with <code>permission_required = "catalog.change_course"</code>, which lets you grant the capability to a group without changing code.</li>
+  <li><strong>Object ownership</strong> — scope the queryset to <code>Course.objects.filter(lecturer=request.user)</code>, so another lecturer's course is not merely forbidden but invisible.</li>
+</ol>
+
+<div class="code" data-file="catalog/views.py (authorisation)" data-lang="python">
+<pre><code class="language-python">from django.contrib import messages
+from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
+from django.views.generic import CreateView, UpdateView
+
+from .forms import CourseForm
+from .models import Course
+
+
+class LecturerRequiredMixin(LoginRequiredMixin, UserPassesTestMixin):
+    def test_func(self):
+        return self.request.user.is_lecturer
+
+
+class CourseCreateView(LecturerRequiredMixin, CreateView):
+    model = Course
+    form_class = CourseForm
+    template_name = "catalog/course_form.html"
+
+    def form_valid(self, form):
+        form.instance.lecturer = self.request.user
+        messages.success(self.request, "Course created.")
+        return super().form_valid(form)
+
+
+class CourseUpdateView(LecturerRequiredMixin, UpdateView):
+    model = Course
+    form_class = CourseForm
+    template_name = "catalog/course_form.html"
+
+    def get_queryset(self):
+        return Course.objects.filter(lecturer=self.request.user)
+
+    def form_valid(self, form):
+        messages.success(self.request, "Course updated.")
+        return super().form_valid(form)
+</code></pre>
+</div>
+
+<p>Note the two different failures. A student who opens <code>/courses/new/</code> is authenticated but fails <code>test_func</code>, so Django raises <code>PermissionDenied</code> and the response is <strong>403 Forbidden</strong>. A lecturer who opens another lecturer's edit URL passes the role gate but the scoped queryset finds nothing, so <code>UpdateView</code> produces <strong>404 Not Found</strong>.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">403 or 404? It is a disclosure decision</p>
+  <p>Return 403 when the existence of the resource is not secret: "you may not edit this course" is useful, honest feedback inside a university. Return 404 when the existence itself is sensitive — another tenant's invoice, a draft post, a support ticket. A 403 confirms the object exists and gives an attacker an oracle for enumerating IDs. Scoping the queryset gives you 404 for free, which is why it is the pattern I default to for anything owned by a user. It also removes the class of bug where a new view is added and the permission check is forgotten: a view that cannot see the row cannot leak it.</p>
+</div>
+
+<p>Groups are how you avoid assigning permissions one user at a time. A "Course managers" group holding <code>catalog.change_course</code> means a new lecturer is one membership row away from the capability, and revoking it is one row too. Assign groups in the admin, or in a data migration if the mapping is part of your domain model.</p>
+
+<div class="code" data-file="terminal (exploring permissions)" data-lang="bash">
+<pre><code class="language-bash">python manage.py shell -c "
+from django.contrib.auth.models import Group, Permission
+from accounts.models import User
+
+group, _ = Group.objects.get_or_create(name='Course managers')
+group.permissions.add(
+    Permission.objects.get(content_type__app_label='catalog', codename='change_course')
+)
+user = User.objects.get(username='lecturer1')
+user.groups.add(group)
+print(user.has_perm('catalog.change_course'))   # True
+print(user.has_perm('catalog.delete_course'))   # False
+"
+</code></pre>
+</div>
+
+<p>For per-object rules more elaborate than ownership — a department chair who can edit every course in their department, a tutor who can grade only their own sections — hand-written checks remain the right starting point. The <code>django-guardian</code> package adds per-object permission tables when the rules become numerous; adopt it when you have more than a handful, not before.</p>
+
+<h2>Passwords and the reset flow</h2>
+
+<p>Django never stores passwords. It stores a hash string such as <code>pbkdf2_sha256$870000$saltsaltsalt$hash...</code>, containing the algorithm, the iteration count, a per-user salt and the digest. <code>check_password()</code> recomputes the digest with the stored parameters and compares in constant time. You never write any of this, and you should never store a password in a <code>CharField</code> "just for now".</p>
+
+<p>The default hasher is PBKDF2-SHA256 with a high iteration count. Argon2id is a better choice on new projects: it is memory-hard, so a GPU-based attacker gains far less. Switching is a settings change plus one dependency, and existing hashes are upgraded automatically on the next successful login.</p>
+
+<div class="code" data-file="campus_hub/settings.py (password hashing)" data-lang="python">
+<pre><code class="language-python"># pip install argon2-cffi
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+    "django.contrib.auth.hashers.ScryptPasswordHasher",
+]
+</code></pre>
+</div>
+
+<p>The reset flow is four views and a token. A user submits their email; Django creates a token from the user's primary key, password hash and last-login timestamp, signs it, and emails a link. The link works once, because a successful reset changes the password hash and therefore invalidates the token. Tokens also expire after <code>PASSWORD_RESET_TIMEOUT</code> seconds, 259200 (three days) by default.</p>
+
+<p>In development, use the console backend: the email body prints in the <code>runserver</code> terminal, which is enough to click the link and is far easier to debug than a real SMTP server.</p>
+
+<div class="code" data-file="campus_hub/settings.py (development email)" data-lang="python">
+<pre><code class="language-python">EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+DEFAULT_FROM_EMAIL = "CampusHub &lt;noreply@campus.example&gt;"
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The reset link that "works" but 404s</p>
+  <p><code>NoReverseMatch: Reverse for 'password_reset_confirm' not found</code> is what you get when you include <code>django.contrib.auth.urls</code> under a namespace and then point your own templates at unqualified names. Either use the built-in include without a namespace, or declare all four reset routes explicitly with <code>name="password_reset_confirm"</code> inside your <code>app_name</code>. Pick one; mixing the two produces links that resolve in one template and fail in another.</p>
+</div>
+
+<h2>Sessions and cookie hardening</h2>
+
+<p>The session cookie is the credential. It is sent on every request, so the flags that protect it are not optional in production.</p>
+
+<div class="code" data-file="campus_hub/settings.py (session policy)" data-lang="python">
+<pre><code class="language-python">SESSION_COOKIE_HTTPONLY = True          # JavaScript cannot read it; limits XSS damage
+SESSION_COOKIE_SAMESITE = "Lax"         # not sent on cross-site POSTs; blocks CSRF by default
+SESSION_COOKIE_SECURE = False           # True in production: HTTPS only (Chapter 11)
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 14  # two weeks
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+
+CSRF_COOKIE_HTTPONLY = False            # readable so JS clients can send the X-CSRFToken header
+CSRF_COOKIE_SECURE = False              # True in production
+</code></pre>
+</div>
+
+<p><code>HttpOnly</code> means an injected script cannot exfiltrate the session cookie, so an XSS bug becomes a temporary nuisance instead of a permanent account takeover. <code>SameSite=Lax</code> means the cookie is not attached to cross-site POST requests, which stops the classic CSRF form. <code>Secure</code> means the cookie is only sent over HTTPS; setting it while running plain HTTP on localhost is a fast way to make login appear to work and then silently forget you.</p>
+
+<p>The two flags that stay <code>False</code> here become <code>True</code> in Chapter 11, when settings split into local and production modules and HTTPS is no longer hypothetical.</p>
+
+<section class="quiz" data-quiz="09">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> What is the correct value for <code>AUTH_USER_MODEL</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>"accounts.models.User"</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>accounts.User</code> (the class itself)</button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>"accounts.User"</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>"User"</code></button>
+    </div>
+    <p class="quiz__explain">The setting is <code>"app_label.ModelName"</code> — the app label, a dot, the model class name. It is a string so it can be resolved lazily, without importing the model during settings loading, which would cause a circular import.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> A signed-in student opens <code>/courses/new/</code>, protected by <code>LecturerRequiredMixin</code>. What should happen?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A redirect to the login page</button>
+      <button type="button" class="quiz__opt" data-opt="b">403 Forbidden, because they are authenticated but fail the role test</button>
+      <button type="button" class="quiz__opt" data-opt="c">404 Not Found, because the URL does not exist for them</button>
+      <button type="button" class="quiz__opt" data-opt="d">The form renders, and the save fails later</button>
+    </div>
+    <p class="quiz__explain"><code>LoginRequiredMixin</code> only redirects anonymous users. An authenticated user who fails <code>UserPassesTestMixin.test_func</code> gets <code>PermissionDenied</code>, which the handler renders as 403. Rendering the form and validating on save would leak the interface and waste the user's time.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why does <code>login()</code> call <code>session.cycle_key()</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">To reduce the size of the session table</button>
+      <button type="button" class="quiz__opt" data-opt="b">To make the cookie expire at browser close</button>
+      <button type="button" class="quiz__opt" data-opt="c">To rehash the password with the newest hasher</button>
+      <button type="button" class="quiz__opt" data-opt="d">To issue a new session ID and defeat session fixation</button>
+    </div>
+    <p class="quiz__explain">If an attacker can plant a known session cookie before the victim logs in, reusing that ID after authentication would hand them a valid session. Cycling the key keeps the data but changes the identifier. Password rehashing is a separate mechanism, triggered by <code>check_password</code>.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Why does <code>CourseForm.Meta.fields</code> list fields explicitly instead of using <code>"__all__"</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">An explicit list stops new sensitive fields such as <code>lecturer</code> from becoming user-editable</button>
+      <button type="button" class="quiz__opt" data-opt="b">Django forbids <code>"__all__"</code> on models with foreign keys</button>
+      <button type="button" class="quiz__opt" data-opt="c">Explicit fields are faster to validate</button>
+      <button type="button" class="quiz__opt" data-opt="d">It prevents the form from running <code>clean()</code></button>
+    </div>
+    <p class="quiz__explain"><code>"__all__"</code> silently includes every field added later. When Chapter 9 adds <code>lecturer</code>, every user with access to the form could reassign a course to themselves. An explicit list fails closed: a new field requires a deliberate decision.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add a <code>role</code> badge to the dashboard heading and make <code>User.__str__</code> include the role for staff accounts. Then check the admin's user list: confirm that <code>display_name</code> and <code>role</code> appear because the model is registered with <code>UserAdmin</code>, and add both to <code>list_display</code>.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Create a "Course managers" group in a data migration, grant it <code>catalog.change_course</code>, and add <code>PermissionRequiredMixin</code> to <code>CourseUpdateView</code> alongside the existing ownership scoping. Verify all four cases: anonymous (302), student (403), lecturer editing their own course (200), lecturer editing someone else's (404). Write the four <code>curl</code> commands or test cases you used into <code>NOTES.md</code>.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Audit every view in CampusHub for object-level authorisation and write <code>docs/adr-0002-authorisation.md</code>. For each view, record: who may call it, what scoping enforces that, and what status code an unauthorised caller receives. Then add a "lecturer sees only their own course's enrolments" page at <code>/courses/&lt;slug&gt;/roster/</code> using a scoped queryset, and explain in the ADR why you chose a 404 over a 403.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.9</h2>
+  <p class="build__tag">campus_hub → accounts/*, catalog/models.py, catalog/forms.py, catalog/views.py, templates</p>
+
+  <p>This is the largest build so far. Work in the order given: the app and model first, the setting second, the database reset third, then views and templates. Doing steps 4 and 5 before step 3 leaves you debugging a migration error in the middle of a template.</p>
+
+  <p><strong>Step 1 — the app and model.</strong> Run <code>startapp accounts</code>, then write <code>accounts/models.py</code> exactly as shown in the walkthrough. Add <code>"accounts"</code> to <code>INSTALLED_APPS</code>, set <code>AUTH_USER_MODEL = "accounts.User"</code>, and add the three login settings plus the email backend from this chapter.</p>
+
+  <p><strong>Step 2 — reset and migrate.</strong> Stop the server, delete <code>db.sqlite3</code>, run <code>makemigrations accounts</code>, then <code>migrate</code>, then <code>seed_catalog</code> and <code>createsuperuser</code>. Confirm the new table exists:</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py shell -c "
+from django.contrib.auth import get_user_model
+print(get_user_model()._meta.db_table)      # accounts_user
+print(get_user_model().objects.count())     # 1 (the superuser)
+"
+</code></pre>
+  </div>
+
+  <p><strong>Step 3 — lecturer ownership on Course.</strong> Add the field, generate one migration, and assign the seeded courses to a lecturer.</p>
+
+  <div class="code" data-file="catalog/models.py (add to Course)" data-lang="python">
+<pre><code class="language-python">    lecturer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="courses_taught",
+    )
+</code></pre>
+  </div>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash"># add "from django.conf import settings" to the imports first
+python manage.py makemigrations catalog --name course_lecturer
+python manage.py migrate
+
+python manage.py shell -c "
+from accounts.models import User
+from catalog.models import Course
+lecturer = User.objects.create_user(
+    'lecturer1', password='dev-only-pass-123', role='lecturer', display_name='Dr Ada Lovelace'
+)
+User.objects.create_user(
+    'student1', password='dev-only-pass-123', role='student', display_name='Grace Hopper'
+)
+Course.objects.update(lecturer=lecturer, is_published=True)
+print('assigned', Course.objects.filter(lecturer=lecturer).count(), 'courses')
+"
+</code></pre>
+  </div>
+
+  <p><strong>Step 4 — protect the form.</strong> Replace <code>CourseForm.Meta.fields</code> with the explicit list. If it currently uses <code>"__all__"</code>, this is the moment that habit becomes a vulnerability: the new <code>lecturer</code> field would otherwise appear in the form and let any lecturer reassign any course.</p>
+
+  <div class="code" data-file="catalog/forms.py" data-lang="python">
+<pre><code class="language-python">from django import forms
+
+from .models import Course
+
+
+class CourseForm(forms.ModelForm):
+    class Meta:
+        model = Course
+        fields = [
+            "term",
+            "department",
+            "code",
+            "title",
+            "description",
+            "credits",
+            "capacity",
+            "is_published",
+        ]
+</code></pre>
+  </div>
+
+  <p><strong>Step 5 — the account views and URLs.</strong> Write <code>accounts/forms.py</code> and <code>accounts/views.py</code> as shown. The URLconf declares every route explicitly, including all four password-reset steps, so the names live in one namespace:</p>
+
+  <div class="code" data-file="accounts/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth import views as auth_views
+from django.urls import path, reverse_lazy
+
+from . import views
+
+app_name = "accounts"
+
+urlpatterns = [
+    path("signup/", views.SignUpView.as_view(), name="signup"),
+    path(
+        "login/",
+        auth_views.LoginView.as_view(template_name="registration/login.html"),
+        name="login",
+    ),
+    path("logout/", auth_views.LogoutView.as_view(), name="logout"),
+    path("dashboard/", views.dashboard, name="dashboard"),
+    path(
+        "password-reset/sent/",
+        auth_views.PasswordResetDoneView.as_view(
+            template_name="registration/password_reset_done.html"
+        ),
+        name="password_reset_done",
+    ),
+    path(
+        "password-reset/complete/",
+        auth_views.PasswordResetCompleteView.as_view(
+            template_name="registration/password_reset_complete.html"
+        ),
+        name="password_reset_complete",
+    ),
+    path(
+        "password-reset/&lt;uidb64&gt;/&lt;token&gt;/",
+        auth_views.PasswordResetConfirmView.as_view(
+            template_name="registration/password_reset_confirm.html",
+            success_url=reverse_lazy("accounts:password_reset_complete"),
+        ),
+        name="password_reset_confirm",
+    ),
+    path(
+        "password-reset/",
+        auth_views.PasswordResetView.as_view(
+            template_name="registration/password_reset_form.html",
+            email_template_name="registration/password_reset_email.txt",
+            subject_template_name="registration/password_reset_subject.txt",
+            success_url=reverse_lazy("accounts:password_reset_done"),
+        ),
+        name="password_reset",
+    ),
+]
+</code></pre>
+  </div>
+
+  <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("accounts/", include("accounts.urls")),
+    path("courses/", include("catalog.urls")),
+]
+</code></pre>
+  </div>
+
+  <p><strong>Step 6 — templates.</strong> Six files under <code>templates/registration/</code> and two under <code>templates/accounts/</code>. Keep them plain; Chapter 16 is where they become interactive.</p>
+
+  <div class="code" data-file="templates/accounts/signup.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Create an account · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Create an account&lt;/h1&gt;
+&lt;form method="post"&gt;
+  {% csrf_token %}
+  {{ form.as_p }}
+  &lt;button type="submit"&gt;Create account&lt;/button&gt;
+&lt;/form&gt;
+&lt;p&gt;Already registered? &lt;a href="{% url 'accounts:login' %}"&gt;Sign in&lt;/a&gt;.&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/login.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Sign in · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Sign in&lt;/h1&gt;
+&lt;form method="post"&gt;
+  {% csrf_token %}
+  {{ form.as_p }}
+  &lt;input type="hidden" name="next" value="{{ next }}"&gt;
+  &lt;button type="submit"&gt;Sign in&lt;/button&gt;
+&lt;/form&gt;
+&lt;p&gt;&lt;a href="{% url 'accounts:password_reset' %}"&gt;Forgot your password?&lt;/a&gt;&lt;/p&gt;
+&lt;p&gt;New here? &lt;a href="{% url 'accounts:signup' %}"&gt;Create an account&lt;/a&gt;.&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/logged_out.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Signed out · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Signed out&lt;/h1&gt;
+&lt;p&gt;You are no longer signed in. &lt;a href="{% url 'accounts:login' %}"&gt;Sign in again&lt;/a&gt;.&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_form.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Reset your password · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Reset your password&lt;/h1&gt;
+&lt;p&gt;Enter the email address on your account. We will send a link that expires in three days.&lt;/p&gt;
+&lt;form method="post"&gt;
+  {% csrf_token %}
+  {{ form.as_p }}
+  &lt;button type="submit"&gt;Send the link&lt;/button&gt;
+&lt;/form&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_done.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Check your inbox · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Check your inbox&lt;/h1&gt;
+&lt;p&gt;If an account exists for that address, a reset link is on its way. In development it appears in the server console.&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_confirm.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Choose a new password · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Choose a new password&lt;/h1&gt;
+{% if validlink %}
+  &lt;form method="post"&gt;
+    {% csrf_token %}
+    {{ form.as_p }}
+    &lt;button type="submit"&gt;Save the new password&lt;/button&gt;
+  &lt;/form&gt;
+{% else %}
+  &lt;p&gt;This reset link is invalid or has expired. &lt;a href="{% url 'accounts:password_reset' %}"&gt;Request a new one&lt;/a&gt;.&lt;/p&gt;
+{% endif %}
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_complete.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Password updated · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Password updated&lt;/h1&gt;
+&lt;p&gt;Your other sessions have been signed out. &lt;a href="{% url 'accounts:login' %}"&gt;Sign in&lt;/a&gt;.&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_email.txt" data-lang="text">
+<pre><code class="language-text">You asked to reset the password for your CampusHub account.
+
+Open this link to choose a new password:
+{{ protocol }}://{{ domain }}{% url 'accounts:password_reset_confirm' uidb64=uid token=token %}
+
+The link works once and expires in three days.
+If you did not ask for this, ignore the email; your password is unchanged.
+</code></pre>
+  </div>
+
+  <div class="code" data-file="templates/registration/password_reset_subject.txt" data-lang="text">
+<pre><code class="language-text">Reset your CampusHub password
+</code></pre>
+  </div>
+
+  <div class="code" data-file="accounts/templates/accounts/dashboard.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Dashboard · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Hello, {{ user.get_full_name }}&lt;/h1&gt;
+
+{% if user.is_lecturer %}
+  &lt;h2&gt;Your courses&lt;/h2&gt;
+  {% if courses %}
+    &lt;ul&gt;
+      {% for course in courses %}
+        &lt;li&gt;
+          &lt;a href="{{ course.get_absolute_url }}"&gt;{{ course.code }} · {{ course.title }}&lt;/a&gt;
+          — {{ course.enrolled_count }} enrolled
+        &lt;/li&gt;
+      {% endfor %}
+    &lt;/ul&gt;
+  {% else %}
+    &lt;p&gt;You have not created a course yet. &lt;a href="{% url 'catalog:course_create' %}"&gt;Create one&lt;/a&gt;.&lt;/p&gt;
+  {% endif %}
+{% else %}
+  &lt;h2&gt;Your enrolments&lt;/h2&gt;
+  {% if enrollments %}
+    &lt;ul&gt;
+      {% for enrollment in enrollments %}
+        &lt;li&gt;
+          &lt;a href="{{ enrollment.course.get_absolute_url }}"&gt;{{ enrollment.course.code }}&lt;/a&gt;
+          — {{ enrollment.get_status_display }}
+        &lt;/li&gt;
+      {% endfor %}
+    &lt;/ul&gt;
+  {% else %}
+    &lt;p&gt;No enrolments yet. &lt;a href="{% url 'catalog:course_list' %}"&gt;Browse the catalogue&lt;/a&gt;.&lt;/p&gt;
+  {% endif %}
+{% endif %}
+{% endblock %}
+</code></pre>
+  </div>
+
+  <p><strong>Step 7 — finish the navigation.</strong> Add the signed-in and signed-out branches to <code>templates/base.html</code>, remembering that logout is a POST form:</p>
+
+  <div class="code" data-file="templates/base.html (nav excerpt)" data-lang="html">
+<pre><code class="language-html">&lt;nav&gt;
+  &lt;a href="{% url 'catalog:course_list' %}"&gt;Courses&lt;/a&gt;
+  {% if user.is_authenticated %}
+    &lt;a href="{% url 'accounts:dashboard' %}"&gt;Dashboard&lt;/a&gt;
+    &lt;form method="post" action="{% url 'accounts:logout' %}"&gt;
+      {% csrf_token %}
+      &lt;button type="submit"&gt;Sign out&lt;/button&gt;
+    &lt;/form&gt;
+  {% else %}
+    &lt;a href="{% url 'accounts:login' %}"&gt;Sign in&lt;/a&gt;
+    &lt;a href="{% url 'accounts:signup' %}"&gt;Create account&lt;/a&gt;
+  {% endif %}
+&lt;/nav&gt;
+</code></pre>
+  </div>
+
+  <p><strong>Step 8 — verify.</strong> Four checks that prove the three authorisation levels actually differ:</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py check
+python manage.py runserver
+
+# 1. anonymous → redirect to login with a next parameter
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://127.0.0.1:8000/accounts/dashboard/
+# 302 http://127.0.0.1:8000/accounts/login/?next=/accounts/dashboard/
+
+# 2. anonymous → 404 on a slug that exists, because the view requires login first
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/courses/cs101-fall-2026/edit/
+
+# 3. sign up in the browser, then open /courses/new/ as a student → 403
+# 4. sign in via the console reset email, set a new password, confirm the link works once
+</code></pre>
+  </div>
+
+  <p>For check 4, watch the <code>runserver</code> terminal after submitting the reset form: the whole email prints there, including the link. Open it, set a password, then reload the link — it must show the "invalid or expired" branch, which is the token being single-use.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git add -A
+git commit -m "ch09: custom user, auth flows and lecturer authorisation"
+</code></pre>
+  </div>
+
+  <p><strong>Definition of done:</strong> <code>AUTH_USER_MODEL</code> is <code>accounts.User</code>; signup logs the user in; logout only accepts POST; a student gets 403 on the create page; a lecturer sees only their own courses on the dashboard and gets 404 editing someone else's; the reset email appears in the console and its link is single-use.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/auth/customizing/">Django docs — Customising authentication</a> — the authoritative page on substituting the user model, including the migration warning you just lived through.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/auth/default/">Django docs — Authentication in web requests</a> — <code>login()</code>, <code>logout()</code>, <code>login_required</code> and the <code>next</code> handling.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/auth/passwords/">Django docs — Password management</a> — hashers, upgrades and the reset-token construction.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/http/sessions/">Django docs — Sessions</a> — the session engine, cookie flags and expiry.</li>
+    <li><a href="https://owasp.org/www-project-top-ten/">OWASP Top Ten</a> — read A01 (Broken Access Control) and A07 (Identification and Authentication Failures) before Chapter 12.</li>
+    <li><a href="https://django-guardian.readthedocs.io/">django-guardian</a> — per-object permissions when ownership checks stop scaling.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="09-auth-users-and-permissions">Mark chapter complete</button>
+</footer>

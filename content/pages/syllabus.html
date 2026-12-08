@@ -1,0 +1,200 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 0 · Orientation <span class="dot"></span> <span>Read this first</span></p>
+  <h1>Syllabus &amp; course design</h1>
+  <p class="lede">This is a 16-week, project-driven course in Django. You will build one application — CampusHub — from a raw socket to a containerised, tested, documented service, then take three independent capstones to portfolio quality. Everything you read here is assessed against work you ship.</p>
+  <ul class="meta-row">
+    <li>CS 493</li>
+    <li>Upper-level elective</li>
+    <li>16 weeks · 12–15 h/week</li>
+    <li>Prerequisite: CS 101 &amp; CS 102</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Course outcomes</h2>
+  <p>On successful completion you will be able to:</p>
+  <ul>
+    <li>Design a relational schema and express it as Django models, migrations and constraints that survive real data.</li>
+    <li>Build server-rendered, accessible interfaces with Django templates, forms and class-based views.</li>
+    <li>Implement authentication, authorisation and object-level access control without introducing privilege-escalation bugs.</li>
+    <li>Write a test suite that catches regressions in models, forms, views and permissions, and wire it into continuous integration.</li>
+    <li>Expose a versioned REST API with documented authentication, permissions, pagination and schema.</li>
+    <li>Ship a containerised Django service with PostgreSQL, a background worker, health checks and a deployment pipeline.</li>
+    <li>Profile and fix performance and security problems, and defend the trade-offs in writing.</li>
+    <li>Present a nontrivial system to a technical audience and explain your decisions.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Assumed knowledge</h2>
+  <ul>
+    <li>Python: functions, classes, modules, packages, comprehensions, exceptions, context managers, virtual environments.</li>
+    <li>CS 102: data structures, Big-O intuition, basic SQL (<code>SELECT</code>, <code>JOIN</code>, <code>GROUP BY</code>).</li>
+    <li>Git: clone, add, commit, branch, push. If any of those words are unfamiliar, do the first two hours of the Git book in the resources page before Week 1.</li>
+    <li>No prior web experience is assumed. The course starts at the socket.</li>
+  </ul>
+</section>
+
+<h2>What kind of course this is</h2>
+
+<p>Most Django tutorials teach you to build a blog in forty minutes. That is a fine way to see the syntax and a terrible way to become employable. The gap between "I followed a tutorial" and "I can be trusted with a production service" is made of things that only appear when a project is allowed to grow: migrations on a table that already has rows, a permission check you forgot, an N+1 query that is invisible until the page has two thousand enrolments, a Celery task that runs before its transaction commits, and a deploy that takes the site down for ninety seconds.</p>
+
+<p>So this course has one spine project, <strong>CampusHub</strong>, and it is rebuilt from a working version in every single chapter. You never start over and you never throw work away. Chapter 1 leaves you with a Django project and a health endpoint; Chapter 18 leaves you with a containerised service whose health endpoint checks its database, whose logs are structured JSON, and whose deployment is a pipeline rather than a ritual.</p>
+
+<figure class="figure">
+<pre class="diagram">Chapter  1 ──▶ v0.1  project + health view
+         2 ──▶ v0.2  catalog app + routes
+         3 ──▶ v0.3  templates + static files
+         4 ──▶ v0.4  models + admin + migrations
+         5 ──▶ v0.5  queries, search, filters, stats
+         6 ──▶ v0.6  enrolments + constraints
+         7 ──▶ v0.7  forms + validation
+         8 ──▶ v0.8  slugs + CBVs + pagination
+         9 ──▶ v0.9  custom user + permissions
+        10 ──▶ v1.0  test suite + CI
+        11 ──▶ v1.1  settings split + media + logs
+        12 ──▶ v1.2  security review + fixes
+        13 ──▶ v1.3  caching + query budgets
+        14 ──▶ v1.4  REST API
+        15 ──▶ v1.5  Celery workers
+        16 ──▶ v1.6  HTMX interaction
+        17 ──▶ v1.7  Docker + deploy pipeline
+        18 ──▶ v1.8  observability + runbook</pre>
+  <figcaption><b>Figure 1.</b> Every version is a working application and a commit. Nothing is a throwaway demo.</figcaption>
+</figure>
+
+<h2>How each chapter works</h2>
+
+<p>Chapters follow a fixed rhythm, and the rhythm is the pedagogy. Do not skip steps 3 and 5; they are where learning actually happens.</p>
+
+<div class="grid-3">
+  <div class="card">
+    <p class="card__kicker">1 · Read</p>
+    <h3>The lecture</h3>
+    <p>Motivation, mechanism, worked examples. Read with the code open. When a mechanism is explained, stop and predict what the next command will print.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">2 · Check</p>
+    <h3>Quiz &amp; checkpoint</h3>
+    <p>Three to five questions with explanations, plus a small task with a hidden solution. Answer before revealing. A wrong answer is information, not a failure.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">3 · Practise</p>
+    <h3>Exercises</h3>
+    <p>Warm-up (recall), core (apply to a new case), stretch (open-ended). The stretch task is usually the one worth writing about later.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">4 · Build</p>
+    <h3>CampusHub increment</h3>
+    <p>Exact commands and complete files that take the project from vX.(Y-1) to vX.Y. Ends with a verification step and a commit.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">5 · Consolidate</p>
+    <h3>Notes &amp; commit</h3>
+    <p>Write three sentences in <code>NOTES.md</code>: what changed, what surprised you, what you would ask a senior engineer. Then commit.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">6 · Review</p>
+    <h3>Spaced recall</h3>
+    <p>At the start of each week, re-answer the previous chapter's quiz from memory. Two minutes buys a remarkable amount of retention.</p>
+  </div>
+</div>
+
+<h2>Assessment</h2>
+
+<p>There are no exams. You are graded on software, written reasoning and one presentation, because that is what hiring processes actually evaluate. Weights are fixed and published in advance.</p>
+
+<table>
+  <thead>
+    <tr><th>Component</th><th>Weight</th><th>What is assessed</th><th>Due</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Chapter labs (18 increments)</td><td>25%</td><td>Each CampusHub version runs, is committed, and passes its verification step</td><td>Weekly</td></tr>
+    <tr><td>Capstone 1 · Tutorly</td><td>20%</td><td>Multi-tenant data model, payments, role-based access, API</td><td>Week 13</td></tr>
+    <tr><td>Capstone 2 · Pulse</td><td>20%</td><td>Data ingestion, background pipelines, dashboards with query budgets</td><td>Week 14</td></tr>
+    <tr><td>Capstone 3 · Critique</td><td>25%</td><td>Collaboration features, notifications, moderation, accessibility</td><td>Week 15</td></tr>
+    <tr><td>Portfolio &amp; presentation</td><td>10%</td><td>README quality, architecture decision record, 12-minute demo, defence of trade-offs</td><td>Week 16</td></tr>
+  </tbody>
+</table>
+
+<p>Grade bands follow the capstone rubric: <strong>A</strong> = production-grade with justified trade-offs and evidence; <strong>B</strong> = correct and tested, thin on operations; <strong>C</strong> = works on the happy path, missing tests or authorisation; <strong>D</strong> = incomplete but recognisably the assignment; <strong>F</strong> = does not run. The full descriptor table is on the <a href="#/p/capstone-rubric">rubric page</a>.</p>
+
+<h2>Weekly schedule</h2>
+
+<p>The schedule assumes 12–15 hours a week: roughly 4 reading, 6 building, 2 on exercises, 1 on notes and review, and the remainder on the capstone you are currently carrying. Self-paced students should keep the order and drop the calendar, not the work.</p>
+
+<table>
+  <thead>
+    <tr><th>Week</th><th>Chapters</th><th>Theme</th><th>Deliverable</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>01, 02</td><td>HTTP, WSGI, project anatomy</td><td>v0.1, v0.2</td></tr>
+    <tr><td>2</td><td>03, 04</td><td>Templates, models, migrations</td><td>v0.3, v0.4</td></tr>
+    <tr><td>3</td><td>05, 06</td><td>ORM depth, data modelling</td><td>v0.5, v0.6</td></tr>
+    <tr><td>4</td><td>07</td><td>Forms, validation, CSRF</td><td>v0.7</td></tr>
+    <tr><td>5</td><td>08, 09</td><td>URLs, CBVs, authentication</td><td>v0.8, v0.9</td></tr>
+    <tr><td>6</td><td>10</td><td>Testing and CI</td><td>v1.0</td></tr>
+    <tr><td>7</td><td>11, 12</td><td>Configuration, security</td><td>v1.1, v1.2</td></tr>
+    <tr><td>8</td><td>13</td><td>Performance and caching</td><td>v1.3</td></tr>
+    <tr><td>9</td><td>14</td><td>REST APIs</td><td>v1.4</td></tr>
+    <tr><td>10</td><td>15, 16</td><td>Background jobs, HTMX</td><td>v1.5, v1.6</td></tr>
+    <tr><td>11</td><td>17, 18</td><td>Deployment, observability</td><td>v1.7, v1.8</td></tr>
+    <tr><td>12</td><td>Capstone 1</td><td>Multi-tenant SaaS</td><td>Tutorly demo</td></tr>
+    <tr><td>13</td><td>Capstone 2</td><td>Data platform</td><td>Pulse demo</td></tr>
+    <tr><td>14</td><td>Capstone 3</td><td>Collaboration platform</td><td>Critique demo</td></tr>
+    <tr><td>15</td><td>Capstone 3</td><td>Hardening and polish</td><td>Final build</td></tr>
+    <tr><td>16</td><td>Portfolio</td><td>README, ADR, demo</td><td>Presentation</td></tr>
+  </tbody>
+</table>
+
+<h2>Using this site</h2>
+
+<p>The site is static — it is served by GitHub Pages and has no server of its own. That is deliberate: your Django application runs on your machine, in a terminal you control, where you can see tracebacks and read logs. The site is the textbook and the lab manual, not the runtime.</p>
+
+<ul>
+  <li><strong>Progress</strong> is stored in your browser's <code>localStorage</code>. "Mark chapter complete" and your quiz answers survive a reload, but not a different browser or a cleared cache. Nothing is uploaded anywhere.</li>
+  <li><strong>Search</strong> with <kbd>Ctrl</kbd>+<kbd>K</kbd> (or <kbd>/</kbd>). It indexes every heading and paragraph, so "select_for_update" or "HX-Request" finds the exact section.</li>
+  <li><strong>Copy buttons</strong> sit on every code block. Copy the whole file when the chapter says the file is complete; copy the fragment when it says "replace these lines".</li>
+  <li><strong>Reading time</strong> is computed per chapter. A 120-minute chapter is a lecture plus a lab, not a single sitting.</li>
+  <li><strong>Printing</strong> works: each chapter prints as a clean handout with code, minus the navigation.</li>
+</ul>
+
+<h2>Getting unstuck: the debugging protocol</h2>
+
+<p>Professional developers are not people who do not get errors; they are people with a procedure. Use this one, in order, before asking anyone for help.</p>
+
+<ol>
+  <li><strong>Read the last line of the traceback out loud.</strong> It names the exception and usually the exact object. <code>KeyError: 'course_id'</code> is a different problem from <code>NoReverseMatch: Reverse for 'course_detail'</code>.</li>
+  <li><strong>Find the deepest frame in your own code.</strong> Everything above it is framework code you did not write; the bug is almost always in your frame.</li>
+  <li><strong>Reproduce in the smallest possible place.</strong> <code>python manage.py shell</code> for ORM problems, a one-line <code>curl</code> for HTTP problems, a single test for view problems.</li>
+  <li><strong>Change one variable at a time.</strong> Two simultaneous edits make the result uninterpretable.</li>
+  <li><strong>Write the question down.</strong> Half the time, phrasing "why does X happen when Y" produces the answer before you send it. If not, you now have a good question: expected behaviour, actual behaviour, the smallest reproduction, the full traceback, and what you already ruled out.</li>
+</ol>
+
+<div class="callout callout--tip">
+  <p class="callout__title">A rule that will save you weeks</p>
+  <p>Never debug against a database you care about. CampusHub's development database is disposable: <code>rm db.sqlite3 &amp;&amp; python manage.py migrate</code> should always be safe. If that command frightens you, your seed data belongs in a management command or a fixture, not in a hand-edited SQLite file. Chapter 4 fixes this properly.</p>
+</div>
+
+<h2>Academic integrity and AI tools</h2>
+
+<p>You may use documentation, search engines, and AI assistants. You may not submit work you cannot explain. The operative test is the <strong>defence</strong>: in the capstone presentation you will be asked why a design decision was made and what you rejected. "The assistant wrote it" is not an answer, and in an interview it is the end of the conversation.</p>
+
+<p>Two habits make AI use legitimate and useful: always retype the code yourself rather than pasting it wholesale, and always ask the tool to explain the line you do not understand before you run it. If you cannot state what a line does, delete it and start again. This is also, conveniently, the fastest way to learn.</p>
+
+<h2>What you will have at the end</h2>
+
+<div class="stat-grid">
+  <div class="stat"><b>4</b><span>shipped applications</span></div>
+  <div class="stat"><b>18</b><span>versioned increments</span></div>
+  <div class="stat"><b>60+</b><span>tests in the reference suite</span></div>
+  <div class="stat"><b>1</b><span>deployed, monitored service</span></div>
+</div>
+
+<p>A hiring manager looking at this work should see: a public repository with a real commit history, a README that explains the architecture in ninety seconds, a test suite that runs in CI, a container that starts from a clean clone, an API with a schema, and a written record of a security review and a performance budget. Those six artefacts are the difference between "knows Django" and "can be left alone with a service". The <a href="#/p/resources">resources page</a> maps them to the questions asked in interviews.</p>
+
+<p>Start with <a href="#/p/setup">Lab 0</a>, then <a href="#/c/01-the-web-before-frameworks">Chapter 1</a>.</p>
+
+<footer class="lesson-foot">
+  <p>Read the assessment table once more before Week 1. The deliverables, not the chapters, are what you are graded on.</p>
+</footer>

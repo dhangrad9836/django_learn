@@ -1,0 +1,466 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 8 · Reference <span class="dot"></span> <span>Anytime</span></p>
+  <h1>Glossary</h1>
+  <p class="lede">Every term this course uses, in the sense the course uses it. Each entry gives the plain meaning first, then the mechanism behind it, and links to the chapter where you built it. Use it before an interview, or when a later chapter assumes a word from an earlier one.</p>
+  <ul class="meta-row">
+    <li>Reference</li>
+    <li>123 terms</li>
+    <li>≈ 9 min read</li>
+    <li>Cross-linked</li>
+  </ul>
+</header>
+
+<p>Read a definition, then say the mechanism out loud without looking: "a QuerySet is lazy <em>because</em> it builds SQL and only sends it when iterated". If the because does not come, follow the chapter link. The vocabulary is the easy part; the causal chain is what interviews test.</p>
+
+<p><strong>Jump to:</strong> <a href="#/p/glossary#a">A</a> · <a href="#/p/glossary#b">B</a> · <a href="#/p/glossary#c">C</a> · <a href="#/p/glossary#d">D</a> · <a href="#/p/glossary#e">E</a> · <a href="#/p/glossary#f">F</a> · <a href="#/p/glossary#g">G</a> · <a href="#/p/glossary#h">H</a> · <a href="#/p/glossary#i">I</a> · <a href="#/p/glossary#j">J</a> · <a href="#/p/glossary#k">K</a> · <a href="#/p/glossary#l">L</a> · <a href="#/p/glossary#m">M</a> · <a href="#/p/glossary#n">N</a> · <a href="#/p/glossary#o">O</a> · <a href="#/p/glossary#p">P</a> · <a href="#/p/glossary#q">Q</a> · <a href="#/p/glossary#r">R</a> · <a href="#/p/glossary#s">S</a> · <a href="#/p/glossary#t">T</a> · <a href="#/p/glossary#u">U</a> · <a href="#/p/glossary#v">V</a> · <a href="#/p/glossary#w">W</a> · <a href="#/p/glossary#x">X</a> · <a href="#/p/glossary#y">Y</a> · <a href="#/p/glossary#z">Z</a></p>
+
+<h2 id="a">A</h2>
+<dl>
+  <dt><strong>ASGI</strong></dt>
+  <dd>Asynchronous version of WSGI; can hold a connection open for WebSockets and streaming. <a href="#/c/01-the-web-before-frameworks">Chapter 1</a></dd>
+
+  <dt><strong>aggregate</strong></dt>
+  <dd>Reduces a whole QuerySet to one dictionary of totals or averages, for when the answer is a single number. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>alert</strong></dt>
+  <dd>Notification for a condition needing a human; must be rare and actionable. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>annotate</strong></dt>
+  <dd>Adds a computed value, usually a related count, as an attribute on every row: a per-row column, unlike aggregate. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>atomic</strong></dt>
+  <dd>Groups statements into one transaction that commits or rolls back entirely. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>authentication</strong></dt>
+  <dd>Establishing who is making a request, never what they may do; Django attaches the result as <code>request.user</code>. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>authorisation</strong></dt>
+  <dd>Deciding whether that user may act on this specific object. Django's built-in permissions are model-wide, so ownership checks are your code. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>autoescaping</strong></dt>
+  <dd>Escapes variable output by default, so data cannot become markup. It blocks most XSS until someone writes <code>|safe</code>. <a href="#/c/03-templates-and-static-files">Chapter 3</a></dd>
+</dl>
+
+<h2 id="b">B</h2>
+<dl>
+  <dt><strong>backup</strong></dt>
+  <dd>Restorable copy of the database and media, proven by an actual restore drill. Backup frequency follows your RPO. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>broker</strong></dt>
+  <dd>Store holding queued messages between the web app and its workers. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+</dl>
+
+<h2 id="c">C</h2>
+<dl>
+  <dt><strong>cache</strong></dt>
+  <dd>Stored copy of expensive work, readable faster than it can be recomputed. Django offers per-site, per-view, template-fragment and low-level caches. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>cache invalidation</strong></dt>
+  <dd>Removing or versioning that copy when the underlying data changes. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>Celery</strong></dt>
+  <dd>Task queue running slow work outside the request cycle: the web process enqueues, a separate worker executes. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>Celery Beat</strong></dt>
+  <dd>Scheduler enqueuing tasks on a timetable; run exactly one instance. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>CI/CD</strong></dt>
+  <dd>Every push linted and tested; a green build packaged and deployed automatically. A failing stage stops the line. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>clickjacking</strong></dt>
+  <dd>Framing your site so clicks land on hidden controls; blocked by frame headers. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>collectstatic</strong></dt>
+  <dd>Copies static files into <code>STATIC_ROOT</code> for WhiteNoise or a proxy to serve. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>Compose</strong></dt>
+  <dd>YAML describing a multi-container stack started with one command. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>constraint</strong></dt>
+  <dd>Database-enforced rule (unique, check, foreign key). Python validation can be bypassed by a management command; a constraint cannot. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>container</strong></dt>
+  <dd>Isolated running process built from an image. It shares the host kernel, so it is lighter than a virtual machine and not a security boundary. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>context</strong></dt>
+  <dd>Dictionary of variables a view hands to its template. <a href="#/c/03-templates-and-static-files">Chapter 3</a></dd>
+
+  <dt><strong>cookie</strong></dt>
+  <dd>Small value the browser returns on every request to an origin. Django stores only an opaque session key in it, never the user id. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>CORS</strong></dt>
+  <dd>Browser rule blocking cross-origin reads unless the server opts in with headers. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+
+  <dt><strong>coverage</strong></dt>
+  <dd>Share of lines your tests execute. Useful as a floor that catches untested modules; executed is not the same as asserted. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>CSRF</strong></dt>
+  <dd>Forged state-changing request from another site. It works because browsers attach cookies automatically; the per-session token is unreadable by the attacker's origin. <a href="#/c/07-forms-and-validation">Chapter 7</a></dd>
+</dl>
+
+<h2 id="d">D</h2>
+<dl>
+  <dt><strong>Docker image</strong></dt>
+  <dd>Immutable layered filesystem plus metadata, from which containers start. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>DTL</strong></dt>
+  <dd>Django's deliberately limited template syntax: variables, filters and tags. <a href="#/c/03-templates-and-static-files">Chapter 3</a></dd>
+</dl>
+
+<h2 id="e">E</h2>
+<dl>
+  <dt><strong>environment variable</strong></dt>
+  <dd>Configuration from the process environment, so one image runs anywhere; secrets live here. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>expand/contract migration</strong></dt>
+  <dd>Three-release column change: add and dual-write, backfill, then drop the old one. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+</dl>
+
+<h2 id="f">F</h2>
+<dl>
+  <dt><strong>F expression</strong></dt>
+  <dd>Refers to a column inside the SQL, avoiding a read-modify-write race in Python. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>factory</strong></dt>
+  <dd>Helper building valid model instances for tests, with per-test overrides. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>feature flag</strong></dt>
+  <dd>Runtime switch enabling code for some users without a deploy. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>fixture</strong></dt>
+  <dd>Serialized rows loaded with <code>loaddata</code>; readable, but brittle as the schema changes. <a href="#/c/04-models-and-migrations">Chapter 4</a></dd>
+
+  <dt><strong>foreign key</strong></dt>
+  <dd>Column holding another table's key, enforced by the database; <code>on_delete</code> decides deletion. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>form</strong></dt>
+  <dd>Class declaring fields, rendering widgets and validating submitted data. A bound form knows whether it is valid and carries field errors. <a href="#/c/07-forms-and-validation">Chapter 7</a></dd>
+
+  <dt><strong>formset</strong></dt>
+  <dd>Several copies of one form on a page, with added and deleted rows handled. <a href="#/c/07-forms-and-validation">Chapter 7</a></dd>
+</dl>
+
+<h2 id="g">G</h2>
+<dl>
+  <dt><strong>Gunicorn</strong></dt>
+  <dd>Pre-forking production WSGI server: several worker processes, no static files, no auto-reload. Worker count and timeout are numbers you choose. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>group</strong></dt>
+  <dd>Named bundle of permissions assigned to users. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+</dl>
+
+<h2 id="h">H</h2>
+<dl>
+  <dt><strong>hash</strong></dt>
+  <dd>One-way digest of a password; verification re-hashes the guess. Django stores algorithm, salt and digest in one string. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>health check</strong></dt>
+  <dd>Endpoint a platform calls to decide traffic routing or restarts. A check that skips the database reports healthy while the site is down. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>HSTS</strong></dt>
+  <dd>Header instructing browsers to use HTTPS for this host for a period. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>HTMX</strong></dt>
+  <dd>HTML attributes that issue requests and swap fragments into the page. The server still renders HTML; no client framework or JSON layer is needed. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+
+  <dt><strong>hydration</strong></dt>
+  <dd>Client JavaScript taking over server-rendered HTML; the cost a SPA pays. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+</dl>
+
+<h2 id="i">I</h2>
+<dl>
+  <dt><strong>idempotency</strong></dt>
+  <dd>Repeating an operation leaves the same result. Retries, webhooks and payment endpoints are unsafe without it. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>IDOR</strong></dt>
+  <dd>Reading another user's row by changing an id because ownership was never checked. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>index</strong></dt>
+  <dd>Structure speeding lookups on a column, at the cost of write time and space. Add one after measuring, because every index taxes every insert. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>integration test</strong></dt>
+  <dd>Test spanning several layers together: view, database and template. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+</dl>
+
+<h2 id="j">J</h2>
+<dl>
+  <dt><strong>JWT</strong></dt>
+  <dd>Signed, self-contained token verified without a lookup, so revocation needs extra machinery. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+</dl>
+
+<h2 id="k">K</h2>
+<dl>
+  <dt><strong>keyset pagination</strong></dt>
+  <dd>Paging from a sort key instead of an offset, staying fast on deep pages. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+</dl>
+
+<h2 id="l">L</h2>
+<dl>
+  <dt><strong>lazy evaluation</strong></dt>
+  <dd>A QuerySet builds SQL but touches the database only when consumed. Chaining filters is free until something needs rows. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+</dl>
+
+<h2 id="m">M</h2>
+<dl>
+  <dt><strong>many-to-many</strong></dt>
+  <dd>Either side has many of the other, stored in a join table. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>media files</strong></dt>
+  <dd>User uploads, kept out of version control and served separately from static files. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>middleware</strong></dt>
+  <dd>Class wrapping every request and response; its order is the order of layers. <a href="#/c/02-anatomy-of-a-django-project">Chapter 2</a></dd>
+
+  <dt><strong>migration</strong></dt>
+  <dd>File describing one schema change. <code>makemigrations</code> writes it, <code>migrate</code> applies it, and the sequence is the database's version control. <a href="#/c/04-models-and-migrations">Chapter 4</a></dd>
+
+  <dt><strong>model</strong></dt>
+  <dd>Class mapping to a database table, where each field becomes a column. The admin, the ORM and migrations all read this one description. <a href="#/c/04-models-and-migrations">Chapter 4</a></dd>
+
+  <dt><strong>ModelForm</strong></dt>
+  <dd>Form generated from a model, deriving fields and validation from the schema. <a href="#/c/07-forms-and-validation">Chapter 7</a></dd>
+
+  <dt><strong>MVT</strong></dt>
+  <dd>Model-View-Template: Django's MVC, in which the view is the controller. <a href="#/c/02-anatomy-of-a-django-project">Chapter 2</a></dd>
+</dl>
+
+<h2 id="n">N</h2>
+<dl>
+  <dt><strong>N+1</strong></dt>
+  <dd>One query for a list plus one per row. Invisible with ten rows, fatal with two thousand; fixed by <code>select_related</code> or <code>prefetch_related</code>. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+</dl>
+
+<h2 id="o">O</h2>
+<dl>
+  <dt><strong>object-level permission</strong></dt>
+  <dd>Check that a user may act on this row, not merely on this model. Django will not do it for you: scope the queryset and test the 404. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>observability</strong></dt>
+  <dd>Inferring internal state from what the system emits: logs, metrics and traces. It turns "the site is slow" into a query on a host. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>OpenAPI</strong></dt>
+  <dd>Machine-readable API description used to generate docs, clients and contract tests. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>ORM</strong></dt>
+  <dd>Layer translating model operations into SQL and result rows into objects. <a href="#/c/04-models-and-migrations">Chapter 4</a></dd>
+</dl>
+
+<h2 id="p">P</h2>
+<dl>
+  <dt><strong>p95</strong></dt>
+  <dd>Latency below which 95 percent of requests fall; averages hide the slow tail. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>pagination</strong></dt>
+  <dd>Splitting results into limit and offset pages; deep offsets get slower. <a href="#/c/08-urls-views-and-class-based-views">Chapter 8</a></dd>
+
+  <dt><strong>partial template</strong></dt>
+  <dd>Fragment rendered on its own and returned for an HTMX swap. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+
+  <dt><strong>permission</strong></dt>
+  <dd>Named capability such as <code>catalog.change_course</code>, checked with <code>has_perm</code>. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>pipeline</strong></dt>
+  <dd>Ordered automated stages a change passes: lint, test, build, publish, deploy. Build once and deploy that exact artifact. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>postmortem</strong></dt>
+  <dd>Blameless incident write-up: timeline, impact, causes and actions with owners. Its purpose is learning, not blame. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>prefetch_related</strong></dt>
+  <dd>Fetches a related set in a second query and joins it in Python, because a SQL join would duplicate the parent rows. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>primary key</strong></dt>
+  <dd>Column uniquely identifying a row; Django adds an auto-incrementing <code>id</code> by default. <a href="#/c/04-models-and-migrations">Chapter 4</a></dd>
+
+  <dt><strong>progressive enhancement</strong></dt>
+  <dd>Working HTML first, JavaScript behaviour layered on top. With JavaScript off, the form still submits and the page still works. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+</dl>
+
+<h2 id="q">Q</h2>
+<dl>
+  <dt><strong>Q object</strong></dt>
+  <dd>Combines query conditions with OR, NOT and grouping. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>QuerySet</strong></dt>
+  <dd>Lazy, chainable description of a query; not a list of rows. It holds SQL fragments until something forces evaluation. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+</dl>
+
+<h2 id="r">R</h2>
+<dl>
+  <dt><strong>rate limiting</strong></dt>
+  <dd>Capping requests per identity and time window to blunt abuse. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>readiness vs liveness</strong></dt>
+  <dd>Whether it can serve now (readiness) versus whether the process is alive (liveness). Fail readiness and you leave the load balancer; fail liveness and you restart. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>Redis</strong></dt>
+  <dd>In-memory key/value store used here as cache, broker and result backend. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>regression</strong></dt>
+  <dd>Previously fixed behaviour broken again by a later change. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>request id</strong></dt>
+  <dd>Unique identifier in every log line belonging to one request. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>retry with backoff</strong></dt>
+  <dd>Re-attempting transient failures after growing, jittered delays, bounded by a maximum. Only idempotent work is safe to repeat. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>reverse proxy</strong></dt>
+  <dd>Server terminating TLS, serving static files and forwarding requests to the app. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+
+  <dt><strong>router</strong></dt>
+  <dd>DRF object turning a ViewSet's actions into URL patterns. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>RPO</strong></dt>
+  <dd>Recovery point objective: how much data you may lose. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>RTO</strong></dt>
+  <dd>Recovery time objective: how long the service may be down. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>runbook</strong></dt>
+  <dd>Concrete checks and actions for one named failure, written for a tired engineer. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+</dl>
+
+<h2 id="s">S</h2>
+<dl>
+  <dt><strong>salt</strong></dt>
+  <dd>Random per-password data hashed with it, so identical passwords produce different digests and precomputed tables fail. Django stores it inside the hash string. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>secret key</strong></dt>
+  <dd>Key signing sessions and tokens; unique per environment, never committed. Leaking it lets an attacker forge sessions. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>select_for_update</strong></dt>
+  <dd>Row lock inside a transaction, so two concurrent requests cannot both pass one capacity check. It only works inside <code>atomic</code>. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>select_related</strong></dt>
+  <dd>Joins a forward foreign key in the same query, removing an extra round trip. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>serializer</strong></dt>
+  <dd>DRF boundary object converting instances to JSON and validating input. Representation, validation and permissions all meet here. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>session</strong></dt>
+  <dd>Server-side state keyed by an identifier stored in a cookie. The cookie carries an opaque key, never user data. <a href="#/c/09-auth-users-and-permissions">Chapter 9</a></dd>
+
+  <dt><strong>settings module</strong></dt>
+  <dd>Python module holding configuration; splits into base, local and production. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>slug</strong></dt>
+  <dd>URL-safe identifier derived from a title or code. <a href="#/c/08-urls-views-and-class-based-views">Chapter 8</a></dd>
+
+  <dt><strong>SPA</strong></dt>
+  <dd>JavaScript client owning routing and rendering over a JSON API. It buys rich interaction at the cost of a second application to build, test and secure. <a href="#/c/16-frontend-integration-with-htmx">Chapter 16</a></dd>
+
+  <dt><strong>SQL injection</strong></dt>
+  <dd>Smuggling SQL through unparameterised input; the ORM parameterises, <code>.raw()</code> may not. <a href="#/c/12-security">Chapter 12</a></dd>
+
+  <dt><strong>static files</strong></dt>
+  <dd>CSS, JS and images shipped with the code, collected into <code>STATIC_ROOT</code>. In production WhiteNoise or a CDN serves them, not Django. <a href="#/c/03-templates-and-static-files">Chapter 3</a></dd>
+
+  <dt><strong>structured logging</strong></dt>
+  <dd>Logs emitted as JSON with named fields, so they can be queried rather than read. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+</dl>
+
+<h2 id="t">T</h2>
+<dl>
+  <dt><strong>task queue</strong></dt>
+  <dd>Durable list of work consumed by separate worker processes. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>TDD</strong></dt>
+  <dd>Red, green, refactor: a failing test first, then the minimum code to pass it. The red step proves the test can fail. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>template</strong></dt>
+  <dd>HTML with DTL placeholders, rendered with a context to produce the response body. Lookup is by name across the configured directories. <a href="#/c/03-templates-and-static-files">Chapter 3</a></dd>
+
+  <dt><strong>test pyramid</strong></dt>
+  <dd>Many unit tests, fewer integration tests, very few end-to-end. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>throttling</strong></dt>
+  <dd>DRF's rate limiting: requests allowed per identity per window. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>through model</strong></dt>
+  <dd>Explicit join model letting a many-to-many carry its own fields. CampusHub's <code>Enrollment</code> is the example: status and enrolled date live on the join. <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a></dd>
+
+  <dt><strong>throughput</strong></dt>
+  <dd>Requests completed per second; the counterpart to latency. <a href="#/c/18-observability-and-operations">Chapter 18</a></dd>
+
+  <dt><strong>token authentication</strong></dt>
+  <dd>Per-user token in the <code>Authorization</code> header instead of a session cookie. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>transaction</strong></dt>
+  <dd>Statements that all commit together or all roll back. <a href="#/c/05-querysets-in-depth">Chapter 5</a></dd>
+
+  <dt><strong>transactional outbox</strong></dt>
+  <dd>Event written in the same transaction as the state change, then published separately. No message is lost, and none is invented for a rolled-back write. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>TTL</strong></dt>
+  <dd>Time to live: how long a cached value or token stays valid. <a href="#/c/13-performance-and-caching">Chapter 13</a></dd>
+
+  <dt><strong>twelve-factor</strong></dt>
+  <dd>Rules for portable services: config in the environment, stateless processes, logs as streams. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+</dl>
+
+<h2 id="u">U</h2>
+<dl>
+  <dt><strong>unit test</strong></dt>
+  <dd>Test of one function or class with no database or network. <a href="#/c/10-testing-and-quality">Chapter 10</a></dd>
+
+  <dt><strong>URLconf</strong></dt>
+  <dd>Ordered table mapping URL patterns, names and namespaces to views. First match wins, so order matters. <a href="#/c/08-urls-views-and-class-based-views">Chapter 8</a></dd>
+
+  <dt><strong>Uvicorn</strong></dt>
+  <dd>ASGI server, usually under Gunicorn, for WebSockets and streaming. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+</dl>
+
+<h2 id="v">V</h2>
+<dl>
+  <dt><strong>versioning</strong></dt>
+  <dd>Keeping <code>/api/v1/</code> stable while adding <code>/api/v2/</code>. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>view</strong></dt>
+  <dd>Callable taking a request and returning a response; Django's controller. <a href="#/c/02-anatomy-of-a-django-project">Chapter 2</a></dd>
+
+  <dt><strong>viewset</strong></dt>
+  <dd>DRF class grouping list, retrieve, create, update and destroy for one resource. <a href="#/c/14-rest-apis-with-drf">Chapter 14</a></dd>
+
+  <dt><strong>volume</strong></dt>
+  <dd>Persistent storage mounted into a container so data survives replacement. Without one, <code>compose down</code> deletes the database. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+</dl>
+
+<h2 id="w">W</h2>
+<dl>
+  <dt><strong>webhook</strong></dt>
+  <dd>Third-party HTTP call on an event, such as a payment succeeding. Verify the signature and stay idempotent, because delivery is retried. <a href="#/p/capstone-1-tutorly">Capstone 1</a></dd>
+
+  <dt><strong>WhiteNoise</strong></dt>
+  <dd>Middleware serving collected static files from the application process. <a href="#/c/11-settings-static-media-and-logging">Chapter 11</a></dd>
+
+  <dt><strong>worker</strong></dt>
+  <dd>Process consuming queued tasks, separate from the web process. <a href="#/c/15-background-jobs-with-celery">Chapter 15</a></dd>
+
+  <dt><strong>WSGI</strong></dt>
+  <dd>Synchronous server-application contract: <code>environ</code>, <code>start_response</code> and returned bytes. It is why one project runs unchanged under <code>runserver</code> and Gunicorn. <a href="#/c/01-the-web-before-frameworks">Chapter 1</a></dd>
+
+  <dt><strong>WSGI server</strong></dt>
+  <dd>Process speaking HTTP and calling a WSGI application, such as Gunicorn or <code>runserver</code>. <a href="#/c/01-the-web-before-frameworks">Chapter 1</a></dd>
+</dl>
+
+<h2 id="x">X</h2>
+<dl>
+  <dt><strong>XSS</strong></dt>
+  <dd>Injecting script through unescaped output; autoescaping blocks the common case. <a href="#/c/12-security">Chapter 12</a></dd>
+</dl>
+
+<h2 id="y">Y</h2>
+<dl>
+  <dt><strong>YAML</strong></dt>
+  <dd>Indentation-based format for <code>compose.yaml</code> and CI, where indentation is syntax. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+</dl>
+
+<h2 id="z">Z</h2>
+<dl>
+  <dt><strong>zero-downtime deployment</strong></dt>
+  <dd>Shipping without refused requests: several instances, health checks, safe migrations, then a traffic swap. It is a property of the process, not of one tool. <a href="#/c/17-deployment-with-docker">Chapter 17</a></dd>
+</dl>
+
+<footer class="lesson-foot">
+  <p>If a term still feels like a definition rather than something you have used, that chapter is worth a second pass.</p>
+</footer>

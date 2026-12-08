@@ -1,0 +1,686 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 8 · Reference <span class="dot"></span> <span>Keep this open</span></p>
+  <h1>Django cheat sheet</h1>
+  <p class="lede">A recall aid, not a tutorial. Every row assumes you have already met the idea in a chapter and need the exact spelling: the argument name, the lookup suffix, the setting, the exception. If a line here is unfamiliar, follow its chapter link instead of memorising it.</p>
+  <ul class="meta-row">
+    <li>Reference</li>
+    <li>Django 5.2</li>
+    <li>Python 3.12+</li>
+    <li>Print-friendly</li>
+  </ul>
+</header>
+
+<h2>Commands</h2>
+
+<p>Everything goes through <code>manage.py</code>, because that file sets <code>DJANGO_SETTINGS_MODULE</code> before Django reads a single setting.</p>
+
+<table>
+  <thead>
+    <tr><th>Command</th><th>What it does</th><th>The trap worth remembering</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>runserver</code></td><td>Development server with auto-reload on port 8000</td><td>Single process, unhardened; never the production answer</td></tr>
+    <tr><td><code>startapp catalog</code></td><td>Creates an app directory</td><td>Run it in the project root, then add the app to <code>INSTALLED_APPS</code></td></tr>
+    <tr><td><code>makemigrations</code></td><td>Writes migration files by diffing models against history</td><td>Commit them; never edit a migration already applied anywhere</td></tr>
+    <tr><td><code>makemigrations --check --dry-run</code></td><td>Exits 1 if models and migrations disagree</td><td>The CI guard that stops "works on my machine"</td></tr>
+    <tr><td><code>migrate</code></td><td>Applies unapplied migrations</td><td>Runs in dependency order across all apps, not just the last one</td></tr>
+    <tr><td><code>migrate catalog 0004</code></td><td>Moves one app to a specific migration</td><td>Backwards migrations lose data; they do not restore it</td></tr>
+    <tr><td><code>sqlmigrate catalog 0005</code></td><td>Prints the SQL a migration will run</td><td>Read it before applying anything that rewrites a table</td></tr>
+    <tr><td><code>showmigrations</code></td><td>Lists applied and pending migrations</td><td><code>[X]</code> means applied; a blank line means pending</td></tr>
+    <tr><td><code>shell</code></td><td>Python REPL with Django configured</td><td><code>python manage.py shell -c "print(Course.objects.count())"</code> avoids the REPL entirely</td></tr>
+    <tr><td><code>createsuperuser</code></td><td>Creates an admin account</td><td>Needs <code>AUTH_USER_MODEL</code> settled first; Chapter 9 resets the database</td></tr>
+    <tr><td><code>collectstatic --noinput</code></td><td>Copies static files into <code>STATIC_ROOT</code></td><td>A build step, not a request-time one</td></tr>
+    <tr><td><code>test</code></td><td>Django's test runner</td><td>CampusHub uses <code>pytest</code> from Chapter 10 instead</td></tr>
+    <tr><td><code>check --deploy</code></td><td>Security and configuration audit</td><td>Run with the production settings module or it checks the wrong config</td></tr>
+    <tr><td><code>dbshell</code></td><td>Opens the database's own client</td><td>Useful for <code>EXPLAIN</code>; changes made here bypass every model rule</td></tr>
+    <tr><td><code>dumpdata catalog.Course</code></td><td>Serialises rows to JSON</td><td>Output can contain personal data; never commit real exports</td></tr>
+    <tr><td><code>loaddata courses</code></td><td>Loads a fixture from <code>fixtures/courses.json</code></td><td>Fixtures rot silently when models change; factories are safer</td></tr>
+  </tbody>
+</table>
+
+<div class="callout callout--tip">
+  <p class="callout__title">The three commands you will type most</p>
+  <p><code>python manage.py makemigrations &amp;&amp; python manage.py migrate</code>, <code>python manage.py shell -c "…"</code>, and <code>pytest -k name -x</code>. Put them in your shell history and stop retyping them.</p>
+</div>
+
+<h2>Project layout at v1.8</h2>
+
+<figure class="figure">
+<pre class="diagram">campus-hub/
+├── manage.py
+├── pyproject.toml            pytest, coverage, ruff config
+├── requirements.txt
+├── .env.example              names only, never values
+├── Dockerfile  compose.yaml
+├── config/
+│   ├── settings/
+│   │   ├── base.py           everything true everywhere
+│   │   ├── local.py          DEBUG=True, console email
+│   │   └── production.py     DEBUG=False, WhiteNoise, secure cookies
+│   ├── celery.py
+│   ├── urls.py               includes catalog, accounts, api, admin
+│   ├── asgi.py
+│   └── wsgi.py
+├── accounts/                 custom User, auth views
+├── api/                      serializers, viewsets, permissions
+├── catalog/
+│   ├── migrations/
+│   ├── templates/catalog/    course_list.html, _course_card.html
+│   ├── admin.py  forms.py  models.py  services.py  tasks.py
+│   ├── urls.py  views.py
+├── templates/                base.html, 404.html, 500.html
+├── static/css/app.css
+├── tests/                    conftest.py, factories.py, test_*.py
+└── docs/                     security-review, performance, runbook</pre>
+  <figcaption><b>Figure 1.</b> Configuration lives in <code>config/</code>; domain code lives in apps. Nothing in an app imports another app's views.</figcaption>
+</figure>
+
+<h2>Models</h2>
+
+<table>
+  <thead>
+    <tr><th>Field</th><th>Column</th><th>Use it for</th><th>Required arguments</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>CharField</code></td><td><code>varchar(n)</code></td><td>Short text</td><td><code>max_length</code></td></tr>
+    <tr><td><code>TextField</code></td><td><code>text</code></td><td>Prose of unknown length</td><td>—</td></tr>
+    <tr><td><code>EmailField</code></td><td><code>varchar(254)</code></td><td>Addresses, validated</td><td>—</td></tr>
+    <tr><td><code>SlugField</code></td><td><code>varchar</code></td><td>URL identifiers</td><td><code>unique=True</code> almost always</td></tr>
+    <tr><td><code>IntegerField</code></td><td><code>integer</code></td><td>Whole numbers</td><td>—</td></tr>
+    <tr><td><code>PositiveSmallIntegerField</code></td><td><code>smallint</code> + check</td><td>Credits, seats, counts</td><td>—</td></tr>
+    <tr><td><code>DecimalField</code></td><td><code>numeric</code></td><td>Money</td><td><code>max_digits</code>, <code>decimal_places</code></td></tr>
+    <tr><td><code>BooleanField</code></td><td><code>boolean</code></td><td>Flags</td><td><code>default</code></td></tr>
+    <tr><td><code>DateField</code> / <code>DateTimeField</code></td><td><code>date</code> / <code>timestamp</code></td><td>Dates, moments</td><td><code>auto_now_add</code> or <code>default=timezone.now</code></td></tr>
+    <tr><td><code>DurationField</code></td><td><code>interval</code> / <code>bigint</code></td><td>Spans of time</td><td>—</td></tr>
+    <tr><td><code>JSONField</code></td><td><code>jsonb</code> / <code>text</code></td><td>Shape-varying data</td><td><code>default=dict</code></td></tr>
+    <tr><td><code>FileField</code> / <code>ImageField</code></td><td><code>varchar</code> + storage</td><td>Uploads</td><td><code>upload_to</code></td></tr>
+    <tr><td><code>UUIDField</code></td><td><code>uuid</code></td><td>Public identifiers</td><td><code>default=uuid.uuid4</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>Field options:</strong> <code>null</code> (database allows NULL), <code>blank</code> (validation allows empty), <code>default</code>, <code>choices</code>, <code>unique</code>, <code>db_index</code>, <code>editable</code>, <code>help_text</code>, <code>validators</code>. For text, use <code>blank=True</code> and never <code>null=True</code>; for numbers and dates, <code>null=True, blank=True</code> means "unknown", which is not the same as <code>0</code>.</p>
+
+<p><strong>Meta options:</strong> <code>ordering</code>, <code>constraints</code> (<code>UniqueConstraint</code>, <code>CheckConstraint</code>), <code>indexes</code> (<code>models.Index(fields=[…])</code>), <code>verbose_name</code>, <code>verbose_name_plural</code>, <code>db_table</code>, <code>get_latest_by</code>, <code>abstract</code>.</p>
+
+<table>
+  <thead>
+    <tr><th>Relationship</th><th>Declaration</th><th>Arguments you always forget</th><th>Reverse accessor</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Many-to-one</td><td><code>models.ForeignKey(Term, on_delete=models.CASCADE, related_name="courses")</code></td><td><code>on_delete</code> is required; <code>related_name</code> makes the reverse legible</td><td><code>term.courses.all()</code></td></tr>
+    <tr><td>One-to-one</td><td><code>models.OneToOneField(User, on_delete=models.CASCADE)</code></td><td>Same signature as FK; adds <code>UNIQUE</code></td><td><code>user.profile</code></td></tr>
+    <tr><td>Many-to-many</td><td><code>models.ManyToManyField(User, related_name="courses")</code></td><td>No <code>on_delete</code>; the join table cascades</td><td><code>user.courses.all()</code></td></tr>
+    <tr><td>M2M with payload</td><td><code>models.ManyToManyField(User, through="Enrollment", related_name="courses")</code></td><td>Reverse accessor is read-only; no <code>.add()</code></td><td>Create <code>Enrollment</code> rows instead</td></tr>
+  </tbody>
+</table>
+
+<p><code>on_delete</code> choices: <code>CASCADE</code> (delete children), <code>PROTECT</code> (refuse, raise <code>ProtectedError</code>), <code>RESTRICT</code> (refuse like PROTECT but deferrable), <code>SET_NULL</code> (needs <code>null=True</code>), <code>SET_DEFAULT</code>, <code>DO_NOTHING</code> (leaves orphans; almost never right).</p>
+
+<h2>Migrations</h2>
+
+<p>Five commands cover the whole lifecycle: <code>makemigrations</code>, <code>migrate</code>, <code>showmigrations</code>, <code>sqlmigrate</code>, <code>makemigrations --check</code>. Adding a non-nullable field to a table with rows takes three releases, not one:</p>
+
+<table>
+  <thead>
+    <tr><th>Step</th><th>Schema state</th><th>Code state</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1. Add the field nullable</td><td><code>null=True</code>, no default</td><td>Nothing writes it yet</td></tr>
+    <tr><td>2. Backfill in a data migration</td><td>Rows now have values</td><td><code>RunPython</code> with a reverse function</td></tr>
+    <tr><td>3. Make it non-nullable</td><td><code>null=False</code>, optional default</td><td>Model and migrations agree</td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="catalog/migrations/0009_backfill_credit_hours.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+
+
+def forwards(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    for course in Course.objects.filter(credit_hours__isnull=True).iterator():
+        course.credit_hours = course.credits
+        course.save(update_fields=["credit_hours"])
+
+
+def backwards(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    Course.objects.update(credit_hours=None)
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0008_course_credit_hours")]
+
+    operations = [
+        migrations.RunPython(forwards, backwards),
+    ]
+</code></pre>
+</div>
+
+<p>Inside a migration, always use <code>apps.get_model()</code>, never <code>from catalog.models import Course</code>: the imported class is today's model, and a migration must keep running against the schema of its own moment.</p>
+
+<h2>ORM: lookups and expressions</h2>
+
+<table>
+  <thead>
+    <tr><th>Lookup</th><th>Matches</th><th>Example</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>exact</code> / <code>iexact</code></td><td>Equality, case-sensitive / insensitive</td><td><code>code__iexact="cs101"</code></td></tr>
+    <tr><td><code>contains</code> / <code>icontains</code></td><td>Substring</td><td><code>title__icontains="data"</code></td></tr>
+    <tr><td><code>startswith</code> / <code>istartswith</code></td><td>Prefix</td><td><code>code__startswith="CS"</code></td></tr>
+    <tr><td><code>endswith</code></td><td>Suffix</td><td><code>email__endswith=".edu"</code></td></tr>
+    <tr><td><code>in</code></td><td>Membership in a list</td><td><code>status__in=["enrolled", "waitlisted"]</code></td></tr>
+    <tr><td><code>gt</code> / <code>gte</code> / <code>lt</code> / <code>lte</code></td><td>Comparison</td><td><code>credits__gte=3</code></td></tr>
+    <tr><td><code>range</code></td><td>Inclusive between two values</td><td><code>starts_on__range=(a, b)</code></td></tr>
+    <tr><td><code>isnull</code></td><td>NULL or not</td><td><code>lecturer__isnull=True</code></td></tr>
+    <tr><td><code>date</code> / <code>year</code> / <code>month</code></td><td>Date parts</td><td><code>created_at__year=2026</code></td></tr>
+    <tr><td><code>regex</code> / <code>iregex</code></td><td>Regular expression (slow; needs an index to scale)</td><td><code>code__regex=r"^CS\d{3}$"</code></td></tr>
+    <tr><td><code>search</code></td><td>PostgreSQL full-text</td><td><code>title__search="algorithms"</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong>Q objects</strong> build boolean trees: <code>Course.objects.filter(Q(code__startswith="CS") | Q(department__code="MATH"), is_published=True)</code>. Negate with <code>~Q(…)</code>. <strong>F expressions</strong> refer to a column inside the query: <code>Course.objects.filter(pk=pk).update(capacity=F("capacity") + 5)</code> is atomic, while reading the value into Python and writing it back is not.</p>
+
+<p><strong>Aggregation:</strong> <code>Count</code>, <code>Sum</code>, <code>Avg</code>, <code>Min</code>, <code>Max</code>, <code>StdDev</code>, <code>Variance</code>. <code>aggregate()</code> returns one dict for the whole set; <code>annotate()</code> attaches a value per row. Filter inside an annotation with <code>Count("enrollments", filter=Q(enrollments__status="enrolled"))</code>, and add <code>distinct=True</code> when joining more than one relation.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">select_related or prefetch_related</p>
+  <p>Forward <code>ForeignKey</code> and <code>OneToOneField</code> → <code>select_related</code> (SQL <code>JOIN</code>, one query). Reverse FK and any <code>ManyToManyField</code> → <code>prefetch_related</code> (a second query, joined in Python). <code>select_related</code> on a many-to-many raises <code>FieldError: Invalid field name(s) given in select_related</code>. For a custom prefetch queryset, wrap it: <code>Prefetch("enrollments", queryset=Enrollment.objects.select_related("student"), to_attr="active_enrollments")</code>.</p>
+</div>
+
+<div class="code" data-file="catalog/queries.py — the eight you write most" data-lang="python">
+<pre><code class="language-python">from django.db.models import Avg, Count, F, Q
+from django.utils import timezone
+
+from .models import Course, Enrollment
+
+# 1. Search with optional filters, no N+1 on the two foreign keys
+def search_courses(query: str):
+    return (
+        Course.objects.select_related("department", "term")
+        .filter(is_published=True, term__is_active=True)
+        .filter(Q(title__icontains=query) | Q(code__icontains=query))
+        .annotate(enrolled=Count("enrollments", filter=Q(enrollments__status="enrolled")))
+        .order_by("department__code", "code")
+    )
+
+
+courses = search_courses("data")
+
+# 2. One row by a unique field, 404 instead of DoesNotExist
+from django.shortcuts import get_object_or_404
+
+course = get_object_or_404(Course.objects.select_related("term"), slug=slug)
+
+# 3. Existence without loading rows
+has_any = Course.objects.filter(is_published=True).exists()
+
+# 4. Aggregate the whole queryset in one query
+stats = Course.objects.aggregate(avg_credits=Avg("credits"), total=Count("id"))
+
+# 5. Per-row annotation, then filter on the alias
+full = Course.objects.annotate(seats=Count("enrollments")).filter(seats__gte=F("capacity"))
+
+# 6. Paginate before evaluating
+from django.core.paginator import Paginator
+
+page_number = 1
+page = Paginator(courses, 12).get_page(page_number)
+
+# 7. Atomic write without a read-modify-write race
+Course.objects.filter(pk=course.pk).update(capacity=F("capacity") + 1)
+
+# 8. Bulk insert, one query instead of N
+Enrollment.objects.bulk_create(
+    [Enrollment(student=s, course=course) for s in students], ignore_conflicts=True
+)
+
+# Row locking inside a transaction
+from django.db import transaction
+
+with transaction.atomic():
+    locked = Course.objects.select_for_update().get(pk=course.pk)
+    locked.capacity -= 1
+    locked.save(update_fields=["capacity"])
+</code></pre>
+</div>
+
+<h2>QuerySet methods</h2>
+
+<table>
+  <thead>
+    <tr><th>Method</th><th>Returns</th><th>Note</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>all()</code> / <code>filter()</code> / <code>exclude()</code></td><td>New QuerySet</td><td>Lazy: no SQL until evaluated</td></tr>
+    <tr><td><code>get()</code></td><td>One object</td><td><code>DoesNotExist</code> or <code>MultipleObjectsReturned</code></td></tr>
+    <tr><td><code>first()</code> / <code>last()</code></td><td>Object or <code>None</code></td><td>Adds <code>ORDER BY pk</code> if unordered</td></tr>
+    <tr><td><code>exists()</code></td><td>bool</td><td>Faster than <code>bool(qs)</code>; never loads rows</td></tr>
+    <tr><td><code>count()</code></td><td>int</td><td><code>len(qs)</code> evaluates the whole queryset instead</td></tr>
+    <tr><td><code>order_by()</code></td><td>QuerySet</td><td><code>"-created_at"</code> descending; <code>"?"</code> is expensive</td></tr>
+    <tr><td><code>values()</code> / <code>values_list()</code></td><td>dicts / tuples</td><td><code>flat=True</code> for single columns</td></tr>
+    <tr><td><code>annotate()</code> / <code>aggregate()</code></td><td>QuerySet / dict</td><td>Per row / whole set</td></tr>
+    <tr><td><code>update()</code> / <code>delete()</code></td><td>row count</td><td>No <code>save()</code>, no signals, no <code>auto_now</code></td></tr>
+    <tr><td><code>bulk_create()</code> / <code>bulk_update()</code></td><td>list</td><td>Bypasses <code>save()</code> and signals</td></tr>
+    <tr><td><code>iterator()</code></td><td>iterator</td><td>Constant memory for large scans</td></tr>
+    <tr><td><code>only()</code> / <code>defer()</code></td><td>QuerySet</td><td>Deferred fields load on access, one query each</td></tr>
+    <tr><td><code>select_for_update()</code></td><td>QuerySet</td><td>Must be inside <code>transaction.atomic()</code></td></tr>
+  </tbody>
+</table>
+
+<h2>Templates</h2>
+
+<table>
+  <thead>
+    <tr><th>Syntax</th><th>Purpose</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>{{ course.title }}</code></td><td>Variable; missing keys render as empty, not an error</td></tr>
+    <tr><td><code>{{ value|default:"—" }}</code></td><td>Filter with an argument</td></tr>
+    <tr><td><code>{% for c in courses %} … {% empty %} … {% endfor %}</code></td><td>Loop with an explicit empty case (<code>forloop.counter</code>, <code>forloop.first</code>)</td></tr>
+    <tr><td><code>{% if x %} … {% elif y %} … {% else %} … {% endif %}</code></td><td>Conditionals; no parentheses, no arithmetic</td></tr>
+    <tr><td><code>{% url 'catalog:course_detail' slug=course.slug %}</code></td><td>Reverse a named URL; raises <code>NoReverseMatch</code></td></tr>
+    <tr><td><code>{% static 'css/app.css' %}</code></td><td>Static URL with the configured prefix</td></tr>
+    <tr><td><code>{% include "catalog/_card.html" with course=course only %}</code></td><td>Render a partial; <code>only</code> prevents context leaks</td></tr>
+    <tr><td><code>{% extends "base.html" %}</code> + <code>{% block content %}</code></td><td>Inheritance; must be the first tag in the child</td></tr>
+    <tr><td><code>{% csrf_token %}</code></td><td>Hidden input required by every POST form</td></tr>
+    <tr><td><code>{% with total=course.capacity %}</code></td><td>Alias an expensive lookup</td></tr>
+    <tr><td><code>{% now "jS F Y" %}</code></td><td>Current date, formatted server-side</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Filters used most:</strong> <code>date:"Y-m-d"</code>, <code>floatformat:2</code>, <code>truncatechars:80</code>, <code>linebreaks</code>, <code>length</code>, <code>join:", "</code>, <code>pluralize</code>, <code>yesno:"yes,no,maybe"</code>, <code>lower</code>, <code>upper</code>, <code>filesizeformat</code>. Autoescaping is on; <code>|safe</code> turns it off and is a cross-site scripting bug unless the string is HTML you generated yourself.</p>
+
+<div class="code" data-file="templates/catalog/_course_card.html" data-lang="html">
+<pre><code class="language-html">&lt;article class="card"&gt;
+  &lt;h3&gt;&lt;a href="{% url 'catalog:course_detail' slug=course.slug %}"&gt;{{ course.code }}&lt;/a&gt;&lt;/h3&gt;
+  &lt;p&gt;{{ course.title }}&lt;/p&gt;
+  &lt;p&gt;{{ course.department.code }} · {{ course.credits }} credits ·
+     {{ course.enrollments.count }} enrolled&lt;/p&gt;
+  {% if course.seats_remaining %}
+    &lt;span&gt;{{ course.seats_remaining }} seats left&lt;/span&gt;
+  {% else %}
+    &lt;span&gt;Waitlist only&lt;/span&gt;
+  {% endif %}
+&lt;/article&gt;
+</code></pre>
+</div>
+
+<h2>Views and URLs</h2>
+
+<table>
+  <thead>
+    <tr><th>Converter</th><th>Matches</th><th>Example</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>str</code></td><td>Any non-empty string without <code>/</code></td><td><code>&lt;str:code&gt;</code></td></tr>
+    <tr><td><code>int</code></td><td>Digits only, zero or more</td><td><code>&lt;int:pk&gt;</code></td></tr>
+    <tr><td><code>slug</code></td><td>Letters, numbers, hyphens, underscores</td><td><code>&lt;slug:slug&gt;</code></td></tr>
+    <tr><td><code>uuid</code></td><td>Formatted UUID</td><td><code>&lt;uuid:id&gt;</code></td></tr>
+    <tr><td><code>path</code></td><td>Anything including <code>/</code></td><td><code>&lt;path:rest&gt;</code></td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="catalog/views.py — function view" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth.decorators import login_required
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_POST
+
+from .models import Course
+from .services import enroll_student
+
+
+def course_list(request):
+    courses = Course.objects.filter(is_published=True).select_related("term")
+    return render(request, "catalog/course_list.html", {"courses": courses})
+
+
+@login_required
+@require_POST
+def enroll(request, slug):
+    course = get_object_or_404(Course, slug=slug, is_published=True)
+    enroll_student(student=request.user, course=course)
+    return redirect(course)  # uses get_absolute_url()
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/views.py — class-based views" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth.mixins import LoginRequiredMixin
+from django.urls import reverse_lazy
+from django.views.generic import CreateView, DetailView, ListView
+
+from .forms import CourseForm
+from .models import Course
+
+
+class CourseListView(ListView):
+    model = Course
+    template_name = "catalog/course_list.html"
+    context_object_name = "courses"
+    paginate_by = 12
+
+    def get_queryset(self):
+        return Course.objects.filter(is_published=True).select_related("term")
+
+
+class CourseDetailView(DetailView):
+    model = Course
+    slug_field = "slug"
+    slug_url_kwarg = "slug"
+
+
+class CourseCreateView(LoginRequiredMixin, CreateView):
+    model = Course
+    form_class = CourseForm
+    template_name = "catalog/course_form.html"
+    success_url = reverse_lazy("catalog:course_list")
+
+    def form_valid(self, form):
+        form.instance.lecturer = self.request.user
+        return super().form_valid(form)
+</code></pre>
+</div>
+
+<p><code>reverse("catalog:course_detail", kwargs={"slug": s})</code> in Python; <code>{% url %}</code> in templates. <code>redirect("catalog:course_list")</code> takes a view name, <code>redirect(course)</code> uses <code>get_absolute_url()</code>, <code>redirect("/courses/")</code> takes a path. A namespace that does not exist raises <code>NoReverseMatch</code> — the argument names must match the URL pattern exactly.</p>
+
+<h2>Forms</h2>
+
+<table>
+  <thead>
+    <tr><th>Stage</th><th>Hook</th><th>Use it for</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>Field validators, <code>to_python()</code></td><td>Type and range: required, <code>max_length</code>, <code>min_value</code></td></tr>
+    <tr><td>2</td><td><code>clean_&lt;field&gt;()</code></td><td>One field's business rule</td></tr>
+    <tr><td>3</td><td><code>clean()</code></td><td>Rules spanning several fields; use <code>self.add_error()</code></td></tr>
+    <tr><td>4</td><td><code>ModelForm._post_clean()</code>, <code>full_clean()</code></td><td>Model validators, <code>validate_unique</code>, constraints</td></tr>
+    <tr><td>5</td><td>Database</td><td><code>IntegrityError</code> — the last line of defence, never the UX</td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="catalog/forms.py" data-lang="python">
+<pre><code class="language-python">from django import forms
+
+from .models import Course
+
+
+class CourseForm(forms.ModelForm):
+    class Meta:
+        model = Course
+        fields = ["term", "department", "code", "title", "description", "credits", "capacity"]
+        widgets = {"description": forms.Textarea(attrs={"rows": 4})}
+
+    def clean_code(self):
+        code = self.cleaned_data["code"].strip().upper()
+        if not code.isalnum():
+            raise forms.ValidationError("Use letters and digits only, e.g. CS101.")
+        return code
+
+    def clean(self):
+        cleaned = super().clean()
+        capacity, credits = cleaned.get("capacity"), cleaned.get("credits")
+        if capacity is not None and credits is not None and capacity < 1:
+            self.add_error("capacity", "A course needs at least one seat.")
+        return cleaned
+</code></pre>
+</div>
+
+<div class="code" data-file="templates/catalog/course_form.html" data-lang="html">
+<pre><code class="language-html">&lt;form method="post" novalidate&gt;
+  {% csrf_token %}
+  {{ form.non_field_errors }}
+  {% for field in form %}
+    &lt;div class="field"&gt;
+      {{ field.label_tag }}
+      {{ field }}
+      {% if field.help_text %}&lt;small&gt;{{ field.help_text }}&lt;/small&gt;{% endif %}
+      {{ field.errors }}
+    &lt;/div&gt;
+  {% endfor %}
+  &lt;button type="submit"&gt;Save&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+</div>
+
+<p><code>form.is_valid()</code> runs all five stages; <code>form.errors</code> is a dict of lists. Always re-render the bound form on failure — never redirect, or the user loses every field they typed.</p>
+
+<h2>Auth and permissions</h2>
+
+<table>
+  <thead>
+    <tr><th>Tool</th><th>Layer</th><th>Signature</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>@login_required</code></td><td>Function view</td><td><code>@login_required(login_url="accounts:login")</code></td></tr>
+    <tr><td><code>LoginRequiredMixin</code></td><td>Class view</td><td>First base class, before <code>View</code></td></tr>
+    <tr><td><code>@permission_required</code></td><td>Function view</td><td><code>@permission_required("catalog.change_course", raise_exception=True)</code></td></tr>
+    <tr><td><code>PermissionRequiredMixin</code></td><td>Class view</td><td><code>permission_required = "catalog.change_course"</code></td></tr>
+    <tr><td><code>user.has_perm()</code></td><td>Anywhere</td><td><code>"catalog.change_course"</code>, <code>"catalog.add_course"</code>, <code>"catalog.delete_course"</code></td></tr>
+    <tr><td><code>user.is_authenticated</code></td><td>Template / Python</td><td>Property, not a method; exists on <code>AnonymousUser</code> too</td></tr>
+  </tbody>
+</table>
+
+<p>A permission answers "may this user use this operation at all". Whether they may touch <em>this row</em> is object-level authorisation, and Django does not ship it: check <code>obj.lecturer_id == request.user.id</code> in <code>get_queryset()</code> or the view, and return 404 rather than 403 so you do not confirm the row exists. Model permissions are created by migrations; custom ones go in <code>Meta.permissions</code>.</p>
+
+<h2>Settings that matter</h2>
+
+<table>
+  <thead>
+    <tr><th>Setting</th><th>Development</th><th>Production</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>DEBUG</code></td><td><code>True</code></td><td><code>False</code> — leaks source, settings and SQL otherwise</td></tr>
+    <tr><td><code>SECRET_KEY</code></td><td>Generated in <code>local.py</code></td><td>From the environment, ≥ 50 chars, never in git</td></tr>
+    <tr><td><code>ALLOWED_HOSTS</code></td><td><code>["127.0.0.1", "localhost"]</code></td><td>Exact hostnames; never <code>["*"]</code></td></tr>
+    <tr><td><code>CSRF_TRUSTED_ORIGINS</code></td><td><code>[]</code></td><td>Full origins with scheme, e.g. <code>https://app.example.edu</code></td></tr>
+    <tr><td><code>DATABASES</code></td><td>SQLite file</td><td>PostgreSQL via <code>DATABASE_URL</code>, <code>CONN_MAX_AGE=60</code></td></tr>
+    <tr><td><code>STATIC_URL</code> / <code>STATIC_ROOT</code> / <code>STATICFILES_DIRS</code></td><td><code>/static/</code>, unset, <code>[BASE_DIR / "static"]</code></td><td><code>STATIC_ROOT</code> set, <code>collectstatic</code> at build, WhiteNoise or CDN serves it</td></tr>
+    <tr><td><code>MEDIA_ROOT</code> / <code>MEDIA_URL</code></td><td>Local directory</td><td>Object storage; never under <code>STATIC_ROOT</code></td></tr>
+    <tr><td><code>AUTH_USER_MODEL</code></td><td><code>"accounts.User"</code></td><td>Same — never change after the first migration</td></tr>
+    <tr><td><code>LOGIN_URL</code> / <code>LOGIN_REDIRECT_URL</code></td><td><code>"/accounts/login/"</code> / <code>"/dashboard/"</code></td><td>Same, as named URLs</td></tr>
+    <tr><td><code>CACHES</code></td><td>LocMem (per process)</td><td>Redis, shared across workers</td></tr>
+    <tr><td><code>LOGGING</code></td><td>Console, <code>DEBUG</code> level</td><td>JSON to stdout, <code>INFO</code>, request id in every record</td></tr>
+    <tr><td><code>SECURE_SSL_REDIRECT</code>, <code>SESSION_COOKIE_SECURE</code>, <code>CSRF_COOKIE_SECURE</code></td><td><code>False</code></td><td><code>True</code> — all three, behind TLS</td></tr>
+    <tr><td><code>SECURE_HSTS_SECONDS</code></td><td><code>0</code></td><td><code>31536000</code> once HTTPS is proven</td></tr>
+    <tr><td><code>EMAIL_BACKEND</code></td><td>Console</td><td>SMTP or a transactional provider</td></tr>
+    <tr><td><code>DEFAULT_AUTO_FIELD</code></td><td><code>"django.db.models.BigAutoField"</code></td><td>Same</td></tr>
+  </tbody>
+</table>
+
+<h2>Testing</h2>
+
+<div class="code" data-file="tests/test_enrollment.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+from catalog.models import Enrollment
+from catalog.services import EnrollmentError, enroll_student
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def unpublished_course(course_factory):
+    return course_factory(is_published=False)
+
+
+def test_enrol_requires_login(client, course):
+    response = client.post(reverse("catalog:enroll", kwargs={"slug": course.slug}))
+    assert response.status_code == 302
+    assert "/accounts/login/" in response["Location"]
+
+
+def test_enrol_creates_one_row(student, course):
+    enroll_student(student=student, course=course)
+    assert Enrollment.objects.filter(student=student, course=course).count() == 1
+
+
+def test_capacity_is_enforced(student, course):
+    course.capacity = 0
+    course.save(update_fields=["capacity"])
+    with pytest.raises(EnrollmentError):
+        enroll_student(student=student, course=course)
+
+
+def test_detail_view_query_budget(client, course, django_assert_num_queries):
+    with django_assert_num_queries(4):
+        client.get(reverse("catalog:course_detail", kwargs={"slug": course.slug}))
+</code></pre>
+</div>
+
+<table>
+  <thead>
+    <tr><th>Tool</th><th>Use</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>client.get/post</code></td><td>Django test client; <code>client.force_login(user)</code> to authenticate</td></tr>
+    <tr><td><code>response.status_code</code></td><td>Assert the number, or <code>assertRedirects(response, url)</code></td></tr>
+    <tr><td><code>response.context["courses"]</code></td><td>Inspect template context (needs <code>django.test.TestCase</code> or pytest-django's <code>client</code>)</td></tr>
+    <tr><td><code>assertContains(response, "text")</code></td><td>Body contains a string, with <code>status_code=</code></td></tr>
+    <tr><td><code>django_assert_num_queries(n)</code></td><td>Exact query count; the N+1 regression test</td></tr>
+    <tr><td><code>@override_settings(CACHES=…)</code></td><td>Swap a dependency for a test double</td></tr>
+  </tbody>
+</table>
+
+<div class="code" data-file="tests/factories.py" data-lang="python">
+<pre><code class="language-python">import factory
+from django.contrib.auth import get_user_model
+
+from catalog.models import Course, Department, Term
+
+
+class UserFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = get_user_model()
+
+    username = factory.Sequence(lambda n: f"student{n}")
+    email = factory.LazyAttribute(lambda o: f"{o.username}@example.edu")
+    role = "student"
+
+
+class DepartmentFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Department
+
+    name = factory.Sequence(lambda n: f"Department {n}")
+    code = factory.Sequence(lambda n: f"D{n}")
+
+
+class CourseFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Course
+
+    term = factory.SubFactory(TermFactory)
+    department = factory.SubFactory(DepartmentFactory)
+    code = factory.Sequence(lambda n: f"CS{100 + n}")
+    title = "Introduction to Programming"
+    capacity = 30
+    is_published = True
+</code></pre>
+</div>
+
+<h2>DRF</h2>
+
+<div class="code" data-file="api/serializers.py, api/views.py, api/urls.py" data-lang="python">
+<pre><code class="language-python">from rest_framework import permissions, routers, serializers, viewsets
+
+from catalog.models import Course
+
+
+class CourseSerializer(serializers.ModelSerializer):
+    department = serializers.StringRelatedField(read_only=True)
+    seats_remaining = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Course
+        fields = ["id", "code", "title", "slug", "credits", "capacity", "seats_remaining", "department"]
+        read_only_fields = ["slug"]
+
+
+class IsLecturerOrReadOnly(permissions.BasePermission):
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return request.user.is_authenticated and request.user.is_lecturer
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return obj.lecturer_id == request.user.id
+
+
+class CourseViewSet(viewsets.ModelViewSet):
+    serializer_class = CourseSerializer
+    permission_classes = [IsLecturerOrReadOnly]
+    lookup_field = "slug"
+    filterset_fields = ["department__code", "term__code"]
+    search_fields = ["code", "title"]
+    ordering_fields = ["code", "created_at"]
+
+    def get_queryset(self):
+        return Course.objects.filter(is_published=True).select_related("department")
+
+
+router = routers.DefaultRouter()
+router.register("courses", CourseViewSet, basename="course")
+urlpatterns = router.urls  # mounted at /api/v1/
+</code></pre>
+</div>
+
+<table>
+  <thead>
+    <tr><th>Permission class</th><th>Allows</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>AllowAny</code></td><td>Everyone, including anonymous</td></tr>
+    <tr><td><code>IsAuthenticated</code></td><td>Any logged-in user</td></tr>
+    <tr><td><code>IsAdminUser</code></td><td><code>is_staff=True</code> only</td></tr>
+    <tr><td><code>IsAuthenticatedOrReadOnly</code></td><td>Anyone reads; authenticated users write</td></tr>
+    <tr><td><code>DjangoModelPermissions</code></td><td><code>add</code>/<code>change</code>/<code>delete</code> model permissions; needs <code>queryset</code></td></tr>
+    <tr><td><code>DjangoObjectPermissions</code></td><td>Per-row permissions; needs a backend that supplies them</td></tr>
+  </tbody>
+</table>
+
+<p><code>has_permission</code> runs before the view; <code>has_object_permission</code> runs only when <code>get_object()</code> is called — a list endpoint never calls it, so scope <code>get_queryset()</code> as well. Put <code>TokenAuthentication</code> before <code>SessionAuthentication</code> if you want a missing credential to be 401 rather than 403.</p>
+
+<h2>Errors to recognise</h2>
+
+<table>
+  <thead>
+    <tr><th>Message</th><th>Actual cause</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>TemplateDoesNotExist: catalog/course_list.html</code></td><td>Path is relative to a <code>templates/</code> directory, and <code>APP_DIRS</code> or <code>DIRS</code> does not include it</td></tr>
+    <tr><td><code>NoReverseMatch: Reverse for 'course_detail' …</code></td><td>Name missing, wrong namespace, or a required kwarg not passed</td></tr>
+    <tr><td><code>DisallowedHost: Invalid HTTP_HOST header</code></td><td>Host absent from <code>ALLOWED_HOSTS</code>; add the exact hostname, not <code>"*"</code></td></tr>
+    <tr><td><code>OperationalError: no such table: catalog_course</code></td><td>Migrations not applied — run <code>migrate</code>, do not create the table by hand</td></tr>
+    <tr><td><code>RelatedObjectDoesNotExist: User has no profile</code></td><td>A missing one-to-one row; create it on user creation or use <code>get_or_create</code></td></tr>
+    <tr><td><code>IntegrityError: UNIQUE constraint failed</code></td><td>A unique index rejected the write; check first, but keep the constraint and handle the error</td></tr>
+    <tr><td><code>MultipleObjectsReturned: get() returned more than one</code></td><td><code>get()</code> on a non-unique filter; use <code>filter().first()</code> or a unique field</td></tr>
+    <tr><td><code>FieldError: Cannot resolve keyword 'x' into field</code></td><td>Lookup typo, or the relation is not on that model; check <code>related_name</code></td></tr>
+    <tr><td><code>django.core.exceptions.ImproperlyConfigured</code></td><td>Settings or a view class is incomplete: missing <code>model</code>, <code>fields</code> without <code>fields</code>/<code>exclude</code>, or a bad <code>DJANGO_SETTINGS_MODULE</code></td></tr>
+    <tr><td><code>SuspiciousFileOperation: Detected path traversal attempt</code></td><td><code>FileField</code> received <code>../</code> or an absolute path; sanitise the filename with <code>os.path.basename</code></td></tr>
+    <tr><td><code>CSRF verification failed. Request aborted.</code></td><td>POST without <code>{% csrf_token %}</code> or without the <code>X-CSRFToken</code> header from JS</td></tr>
+    <tr><td><code>403 Forbidden — CSRF cookie not set</code></td><td>Cookies blocked, <code>CSRF_COOKIE_SECURE</code> over plain HTTP, or a cross-origin POST without <code>CSRF_TRUSTED_ORIGINS</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout callout--trap">
+  <p class="callout__title">Read the exception type before the message</p>
+  <p><code>OperationalError</code> is the database talking, so the fix is schema or connection — migrations, credentials, hostname. <code>ProgrammingError</code> is usually your SQL or a column that does not exist. <code>ImproperlyConfigured</code> is Django telling you a setting or class is wrong before any query runs. The type narrows the search space far more than the sentence does.</p>
+</div>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/querysets/">QuerySet API reference</a> — the page to search, not read.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/fields/">Model field reference</a> — every field and option.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/templates/builtins/">Built-in template tags and filters</a> — the complete filter list.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/settings/">Settings reference</a> — the authoritative value for every row above.</li>
+    <li><a href="https://www.django-rest-framework.org/api-guide/permissions/">DRF permissions</a> — <code>has_permission</code> versus <code>has_object_permission</code>, with examples.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>If you find yourself looking up the same row three times, write it in your own words in <code>NOTES.md</code>. That is the version you will remember.</p>
+</footer>

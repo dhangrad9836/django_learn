@@ -1,0 +1,483 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 7 · Capstones <span class="dot"></span> <span>Week 14–15</span></p>
+  <h1>Critique: a blind peer-review platform</h1>
+  <p class="lede">A writing course needs drafts read by other students, and it needs that reading to be honest. Your job is to build the workflow, the authorisation and the file handling that make anonymous review trustworthy: drafts that cannot be read by the wrong person, comments that cannot be traced to an author before release, and a moderation trail that survives an appeal.</p>
+  <ul class="meta-row">
+    <li>Capstone 3</li>
+    <li>3 weeks</li>
+    <li>Advanced</li>
+    <li>Portfolio-grade</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What you will demonstrate</h2>
+  <p>This capstone is assessed on correctness under adversarial conditions. By the end you will have shown that you can:</p>
+  <ul>
+    <li>Model a multi-step editorial workflow as an explicit state machine with guarded, idempotent transitions.</li>
+    <li>Enforce four independent levels of authorisation — authentication, role, relationship and state — in one place.</li>
+    <li>Keep a document private by serving it through an authorising view rather than a media URL.</li>
+    <li>Design a blind-review boundary and prove with tests that neither party can identify the other early.</li>
+    <li>Send notifications that aggregate instead of multiplying, with a deduplication key in the database.</li>
+    <li>Meet WCAG 2.2 AA for a keyboard-only review flow, including dynamic HTMX updates.</li>
+    <li>Produces an audit trail that answers "who changed this, when, and why" without guesswork.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapters <a href="#/c/09-auth-users-and-permissions">09</a> (auth), <a href="#/c/12-security">12</a> (security), <a href="#/c/15-background-jobs-with-celery">15</a> (Celery) and <a href="#/c/16-frontend-integration-with-htmx">16</a> (HTMX) complete.</li>
+    <li>Read <a href="#/p/capstone-rubric">the rubric</a> before Week 1; it defines the demo script you are graded against.</li>
+    <li><code>pip install "django~=5.2" django-environ psycopg[binary] celery redis</code> in a fresh virtual environment. HTMX is vendored, as in Chapter 16, and file-type checks read the first bytes directly plus <code>zipfile</code> for DOCX — no native <code>libmagic</code> dependency to install.</li>
+    <li>A PostgreSQL instance in Docker; SQLite is acceptable only while you are prototyping the models.</li>
+  </ul>
+</section>
+
+<h2>Scenario</h2>
+
+<p>Critique is used by one university writing course with 180 students, six instructors and a writing centre. Each week every student submits a draft of 1,500–3,000 words as a PDF or DOCX. The instructor assigns each draft to two reviewers drawn from the same seminar. Reviewers annotate the document at specific passages, score it against a published rubric, and write a summary. The author responds, the instructor moderates disputes, and only when the instructor releases the reviews does either party learn who the other was.</p>
+
+<p>Four roles, and the role is not the whole permission. A reviewer may see a draft <em>because</em> they are assigned to it, and only while it is under review. That second fact is where most implementations fail.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Student</p>
+    <h3>Author</h3>
+    <p>Submits one draft per assignment, sees their own submission, their received reviews after release, and their own grades. Cannot see other drafts, the reviewer's name before release, or the rubric's internal notes.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Student</p>
+    <h3>Reviewer</h3>
+    <p>Sees only drafts assigned to them, and only fields that cannot identify the author. Writes anchored comments and rubric scores. Cannot see the other reviewer's comments until the instructor releases them.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Staff</p>
+    <h3>Instructor</h3>
+    <p>Creates assignments and rubrics, assigns reviewers, sees everything in their own course, moderates comments, releases reviews, and can reopen a submission with a recorded reason.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Staff</p>
+    <h3>Administrator</h3>
+    <p>Manages accounts, courses and terms, and reads the audit log. Deliberately cannot edit rubric scores; separation of duties is a requirement, not a nicety.</p>
+  </div>
+</div>
+
+<p>The academic-integrity constraint is the one that shapes the schema: <strong>a reviewer must not be able to identify the author, and an author must not be able to identify the reviewer, until the instructor releases the review.</strong> Anonymity here is not a display preference. It is an authorisation property with a release timestamp, and it must hold in the HTML, in the API, in error messages, in file metadata and in search results.</p>
+
+<h2>User stories</h2>
+
+<p><span class="pill pill--green">MUST</span> stories are the acceptance criteria. <span class="pill pill--amber">SHOULD</span> stories are expected of a good submission. <span class="pill pill--violet">COULD</span> work must not delay the musts.</p>
+
+<table>
+  <thead>
+    <tr><th>Priority</th><th>As a…</th><th>I want to…</th><th>So that…</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>student</td><td>upload a PDF or DOCX draft before the deadline</td><td>my work enters the review queue</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>instructor</td><td>assign two reviewers per draft</td><td>every author gets feedback</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>reviewer</td><td>comment on an exact passage</td><td>feedback points at the sentence, not the whole essay</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>reviewer</td><td>score the draft against the rubric</td><td>the grade is defensible</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>author</td><td>see reviews only after release</td><td>the process is fair and anonymous</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>instructor</td><td>hide a comment that breaks the rules</td><td>moderation is possible without deleting evidence</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>administrator</td><td>read an audit trail of state changes</td><td>an appeal can be resolved from facts</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>author</td><td>reply to a review</td><td>I can disagree with a reason</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>instructor</td><td>reopen a submission with a recorded reason</td><td>late work is handled without editing the database</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>reviewer</td><td>save a draft review and finish later</td><td>long comments are not lost to a timeout</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>instructor</td><td>export grades as CSV</td><td>the registrar's spreadsheet can be filled in</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>reviewer</td><td>receive a weekly digest</td><td>my inbox is not a notification log</td></tr>
+  </tbody>
+</table>
+
+<h2>Non-goals</h2>
+
+<ul>
+  <li><strong>No rich-text editor.</strong> Drafts are uploaded files; the annotation layer lives in your database, not in a collaborative document engine.</li>
+  <li><strong>No real-time co-editing.</strong> Two reviewers work independently; that is the point of having two.</li>
+  <li><strong>No plagiarism detection.</strong> You define the integration seam and document it; you do not call a vendor.</li>
+  <li><strong>No multi-institution tenancy.</strong> One university, many courses. Tutorly already covers tenancy; repeating it here adds no new evidence.</li>
+  <li><strong>No email service dependency.</strong> The console backend in development, a documented SMTP configuration in production, and no vendor account in the repository.</li>
+  <li><strong>No native mobile app.</strong> A responsive review flow and a documented JSON API are enough.</li>
+</ul>
+
+<h2>Architecture</h2>
+
+<figure class="figure">
+<pre class="diagram">  student ──upload──▶ Submission (quarantine) ──scan task──▶ clean
+                            │                                   │
+                     instructor assigns 2 reviewers             │
+                            ▼                                   │
+                    ReviewAssignment ──▶ anchored comments ◀────┘
+                            │              rubric scores
+                            ▼
+                    instructor moderation ──▶ release (timestamp)
+                            │
+              ┌─────────────┴──────────────┐
+              ▼                            ▼
+     author sees reviews            reviewer identity revealed
+     (reviewer still hidden)        (author identity revealed)</pre>
+  <figcaption><b>Figure 1.</b> Every arrow is a guarded transition. The release timestamp is the single fact that flips both anonymity flags, which is why it is stored once on the assignment rather than computed per view.</figcaption>
+</figure>
+
+<p>Five decisions define the system. Each names what you rejected, because that is the question a reviewer will ask.</p>
+
+<ol>
+  <li><strong>Files live outside <code>MEDIA_ROOT</code> and are served by a view.</strong> Rejected: a public media URL with a random filename — unguessable is not authorised, and a leaked URL never expires.</li>
+  <li><strong>Anonymity is enforced by projection, not by template conditionals.</strong> Reviewer-facing views load a submission through a queryset that excludes the author relation entirely, so a template cannot accidentally print a name it never received.</li>
+  <li><strong>State transitions live in one service function.</strong> Rejected: calling <code>submission.status = "released"; submission.save()</code> from three views — the fourth view forgets the permission check and the audit entry.</li>
+  <li><strong>Comments store character offsets plus the quoted text.</strong> Rejected: storing only the offsets, because an edited draft silently re-anchors a comment to the wrong paragraph — the trap below.</li>
+  <li><strong>Notifications are rows with a deduplication key.</strong> Rejected: sending email inline from each view — one 40-comment review would send 40 messages and the instructor would filter the whole domain.</li>
+</ol>
+
+<h2>Data model</h2>
+
+<table>
+  <thead>
+    <tr><th>Model</th><th>Key fields</th><th>Why it exists</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>Course</code></td><td><code>code</code>, <code>title</code>, <code>instructor</code>, <code>term</code>, <code>enrolled_students</code> (M2M)</td><td>Scope for every instructor query and the source of "may this student submit".</td></tr>
+    <tr><td><code>Assignment</code></td><td><code>course</code>, <code>title</code>, <code>brief</code>, <code>opens_at</code>, <code>due_at</code>, <code>review_due_at</code>, <code>release_at</code></td><td>Deadlines are policy; keeping them as data lets a course change them without a deploy.</td></tr>
+    <tr><td><code>RubricCriterion</code></td><td><code>assignment</code>, <code>label</code>, <code>max_points</code>, <code>order</code>, unique <code>(assignment, order)</code></td><td>Scores are meaningless without the scale they were given on.</td></tr>
+    <tr><td><code>Submission</code></td><td><code>assignment</code>, <code>author</code>, <code>file</code>, <code>text_version</code>, <code>status</code>, <code>scan_status</code>, <code>submitted_at</code></td><td>The draft. <code>text_version</code> increments on resubmission so old comments keep their anchors.</td></tr>
+    <tr><td><code>ReviewAssignment</code></td><td><code>submission</code>, <code>reviewer</code>, <code>status</code>, <code>due_at</code>, unique <code>(submission, reviewer)</code></td><td>The authorisation record: a reviewer sees a draft because this row exists, not because they are a student.</td></tr>
+    <tr><td><code>Comment</code></td><td><code>review</code>, <code>anchor_start</code>, <code>anchor_end</code>, <code>quoted_text</code>, <code>body</code>, <code>visibility</code>, <code>moderated_at</code></td><td>Anchored feedback. Visibility is <code>author</code>, <code>reviewers</code> or <code>staff</code>.</td></tr>
+    <tr><td><code>RubricScore</code></td><td><code>review</code>, <code>criterion</code>, <code>points</code>, <code>justification</code>, unique <code>(review, criterion)</code></td><td>One score per criterion, with the reasoning attached.</td></tr>
+    <tr><td><code>Notification</code></td><td><code>recipient</code>, <code>kind</code>, <code>payload</code> (JSON), <code>dedupe_key</code> (unique), <code>sent_at</code>, <code>read_at</code></td><td>Aggregation and delivery state in one place.</td></tr>
+    <tr><td><code>ModerationAction</code></td><td><code>actor</code>, <code>target_type</code>, <code>target_id</code>, <code>action</code>, <code>reason</code>, <code>created_at</code></td><td>Append-only audit. Nothing is deleted; comments are hidden and the hide is recorded.</td></tr>
+  </tbody>
+</table>
+
+<h2>Workflow as a state machine</h2>
+
+<p>A submission moves through <code>draft → submitted → under_review → released</code>, with <code>withdrawn</code> and <code>flagged</code> as branches. Only an instructor may release; only the author may submit or withdraw; a reviewer may flag but never release. Encode the allowed moves once, and make every transition go through it.</p>
+
+<div class="code" data-file="reviews/services.py" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+
+from .models import ModerationAction, Submission
+
+
+class IllegalTransition(Exception):
+    def __init__(self, current: str, target: str, allowed: set[str]):
+        self.current, self.target, self.allowed = current, target, allowed
+        super().__init__(f"cannot move {current} to {target}")
+
+
+ALLOWED = {
+    Submission.Status.DRAFT: {Submission.Status.SUBMITTED},
+    Submission.Status.SUBMITTED: {Submission.Status.UNDER_REVIEW, Submission.Status.WITHDRAWN},
+    Submission.Status.UNDER_REVIEW: {
+        Submission.Status.RELEASED,
+        Submission.Status.FLAGGED,
+        Submission.Status.WITHDRAWN,
+    },
+    Submission.Status.FLAGGED: {Submission.Status.UNDER_REVIEW, Submission.Status.RELEASED},
+    Submission.Status.RELEASED: set(),
+    Submission.Status.WITHDRAWN: set(),
+}
+
+INSTRUCTOR_ONLY = {Submission.Status.UNDER_REVIEW, Submission.Status.RELEASED, Submission.Status.FLAGGED}
+
+
+@transaction.atomic
+def transition(*, submission_id: int, target: str, actor, reason: str = "") -&gt; Submission:
+    submission = Submission.objects.select_for_update().get(pk=submission_id)
+
+    if submission.status == target:
+        return submission  # idempotent: a retried request is not an error
+
+    allowed = ALLOWED[submission.status]
+    if target not in allowed:
+        raise IllegalTransition(submission.status, target, allowed)
+
+    if target in INSTRUCTOR_ONLY and actor.role != actor.Role.INSTRUCTOR:
+        raise PermissionDenied("only an instructor may perform this transition")
+    if target == Submission.Status.SUBMITTED and submission.author_id != actor.pk:
+        raise PermissionDenied("only the author may submit")
+
+    submission.status = target
+    submission.save(update_fields=["status", "updated_at"])
+
+    ModerationAction.objects.create(
+        actor=actor,
+        target_type="submission",
+        target_id=submission.pk,
+        action=f"transition:{target}",
+        reason=reason,
+    )
+    return submission
+</code></pre>
+</div>
+
+<p>The view maps <code>IllegalTransition</code> to <strong>409 Conflict</strong> and includes the transitions that <em>are</em> legal, so a client can correct itself instead of guessing. It maps <code>PermissionDenied</code> to 404 when the actor has no relationship with the submission at all, and 403 when they do but lack the role — that distinction is the deep dive below.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">403 or 404? It depends on what you are protecting</p>
+  <p>A 403 says "this exists, and you may not have it". A 404 says "as far as you are concerned, this does not exist". Use 404 whenever the <em>existence</em> of the object is information the requester should not have: another student's draft, another reviewer's assignment, a submission in a course you are not enrolled in. Use 403 when the object is legitimately visible — an author trying to release their own review, a reviewer trying to edit after the deadline — because there the useful message is "you can see this, but not do that". Getting this backwards leaks an enumeration oracle: walk <code>/submissions/1..5000/</code> and a 403/404 difference tells an attacker exactly how many drafts exist and when one appears. Write the rule into the queryset, not into each view, and test both codes deliberately.</p>
+</div>
+
+<h2>Files: private by default</h2>
+
+<p>Chapter 11 taught media files for a syllabus PDF that anyone enrolled could read. A draft is different: it is personal data with a deadline on its disclosure. Three things make it safe. The file is stored under a UUID path outside the public media root. The original filename is kept as metadata only. Every read goes through a view that loads the submission through the caller's scoped queryset, so a URL cannot be shared usefully.</p>
+
+<div class="code" data-file="reviews/views.py" data-lang="python">
+<pre><code class="language-python">from django.http import FileResponse, Http404
+from django.shortcuts import get_object_or_404
+from django.views.decorators.http import require_GET
+
+from .models import Submission
+
+
+@require_GET
+def download_submission(request, pk: int):
+    submission = get_object_or_404(Submission.objects.visible_to(request.user), pk=pk)
+
+    if submission.scan_status != Submission.ScanStatus.CLEAN:
+        # A file still scanning, or one that failed, is indistinguishable from absent.
+        raise Http404
+
+    response = FileResponse(
+        submission.file.open("rb"),
+        as_attachment=True,
+        filename=f"submission-{submission.pk}-v{submission.text_version}.pdf",
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Disposition"] = f'attachment; filename="{response.filename}"'
+    return response
+</code></pre>
+</div>
+
+<p>In production, do not stream a 4 MB PDF through Gunicorn. Use an <code>X-Accel-Redirect</code> header that Nginx turns into an internal file response, or a short-lived presigned object-storage URL generated only after the permission check. The rule that survives every deployment: the authorisation decision happens in Django, and the storage layer is told what to serve, never asked whether it may.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The trap: an edit silently moves every comment</p>
+  <p>Anchors stored as "characters 480–512" are correct exactly until the author resubmits with a paragraph inserted on page one. Every later offset shifts, and a comment about a weak conclusion now points at the bibliography — with no error anywhere. Fix it with three fields working together: <code>anchor_start</code>, <code>anchor_end</code> and <code>quoted_text</code>. When the draft changes, re-locate the quote in the new text, and if it cannot be found, mark the comment <code>orphaned</code> and show it in a separate list rather than guessing. Also bump <code>text_version</code> so the review records which version it was written against. Displaying "comment on version 1, draft is now version 2" is honest; silently re-anchoring is not.</p>
+</div>
+
+<h2>Blind review is an authorisation test, not a template flag</h2>
+
+<p>The reviewer's page loads a submission through a queryset that never selects the author, and the response is tested for the author's name and email. That is a stronger guarantee than <code>{% if not anonymous %}</code>, because it fails closed: a new template that asks for <code>{{ submission.author }}</code> gets nothing to print.</p>
+
+<div class="code" data-file="tests/test_permission_matrix.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "actor_fixture,expected_status",
+    [
+        ("author", 200),
+        ("assigned_reviewer", 200),
+        ("other_student", 404),
+        ("other_course_instructor", 404),
+        ("instructor", 200),
+        ("admin", 404),  # admins audit metadata; they do not read drafts
+    ],
+)
+def test_submission_detail_permission_matrix(
+    client, request, actor_fixture, expected_status, submission
+):
+    actor = request.getfixturevalue(actor_fixture)
+    client.force_login(actor)
+
+    response = client.get(reverse("reviews:submission_detail", args=[submission.pk]))
+
+    assert response.status_code == expected_status
+
+
+@pytest.mark.django_db
+def test_reviewer_page_never_leaks_author_identity(client, assigned_reviewer, submission):
+    client.force_login(assigned_reviewer)
+
+    body = client.get(reverse("reviews:review_workspace", args=[submission.pk])).content.decode()
+
+    assert submission.author.display_name not in body
+    assert submission.author.email not in body
+    assert "mailto:" not in body
+</code></pre>
+</div>
+
+<p>Add the mirror test as well: before release, the author's page must not contain the reviewer's name or the other reviewer's comments; after <code>release_at</code>, it must contain both. A single boolean in the test file that flips with <code>timezone.now()</code> patched is worth more than a paragraph of documentation.</p>
+
+<h2>Notifications without a mail storm</h2>
+
+<p>A 40-comment review triggers 40 comment rows. Sending mail per row is how a platform gets its domain blocklisted. The design has three parts: notifications are database rows, each carries a <code>dedupe_key</code> that collapses the same event for the same recipient, and a scheduled task delivers a digest. Only two events interrupt: "your draft was released" and "a moderator hid your comment", because both need action.</p>
+
+<div class="code" data-file="notifications/services.py" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+
+from .models import Notification
+
+
+@transaction.atomic
+def notify(*, recipient, kind: str, key: str, payload: dict) -&gt; Notification:
+    notification, _ = Notification.objects.get_or_create(
+        dedupe_key=f"{kind}:{recipient.pk}:{key}",
+        defaults={"recipient": recipient, "kind": kind, "payload": payload},
+    )
+    return notification
+
+
+def review_submitted(review) -&gt; None:
+    # One row per reviewer, not one per comment.
+    notify(
+        recipient=review.assignment.submission.author,
+        kind="review_activity",
+        key=f"submission:{review.assignment.submission_id}",
+        payload={"review_id": review.pk, "count": review.comments.count()},
+    )
+</code></pre>
+</div>
+
+<p>The digest task runs hourly, groups unsent rows per recipient, sends one message with a count and a link, and stamps <code>sent_at</code> in the same transaction that claims the rows with <code>select_for_update(skip_locked=True)</code>. That single query is what makes two concurrent workers safe; without it, the same digest goes out twice whenever a deploy overlaps a schedule tick.</p>
+
+<h2>Accessibility is part of the workflow</h2>
+
+<p>The review workspace is a form-heavy page used for an hour at a time. That makes it exactly the kind of interface where inaccessible markup becomes an accommodation request. The requirements are specific and testable:</p>
+
+<ul>
+  <li><strong>Keyboard only.</strong> Every action — open the draft, jump to a comment, score a criterion, submit — is reachable in a sensible tab order with a visible focus ring. No drag-only interaction; anchoring a comment has a keyboard path via "select text and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd>" plus a fallback that anchors to the paragraph.</li>
+  <li><strong>Focus after a swap.</strong> When HTMX replaces the comment list, focus moves to the new comment's heading, not to <code>&lt;body&gt;</code>, and an <code>aria-live="polite"</code> region announces "comment added". Without both, a screen-reader user has no idea anything happened.</li>
+  <li><strong>Errors are programmatically associated.</strong> Each field error carries an <code>id</code> referenced by <code>aria-describedby</code>, and the summary at the top of the form links to the first invalid field.</li>
+  <li><strong>Contrast and targets.</strong> Body text at 4.5:1 or better, focus indicators at 3:1, and hit targets at least 24×24 CSS pixels — 44×44 for primary actions on touch. WCAG 2.2 added the target-size criterion; a row of 16-pixel icon buttons fails it.</li>
+  <li><strong>No surprise timeouts.</strong> A draft review is saved server-side every 20 seconds and on blur. If a session expires, the save endpoint returns 401 with a message that lets the client re-authenticate and retry rather than discarding the text.</li>
+</ul>
+
+<h2>Surface</h2>
+
+<table>
+  <thead>
+    <tr><th>Method</th><th>Path</th><th>Who</th><th>Notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>GET</td><td><code>/courses/&lt;code&gt;/</code></td><td>enrolled, staff</td><td>Assignment list scoped to membership</td></tr>
+    <tr><td>POST</td><td><code>/assignments/&lt;id&gt;/submit/</code></td><td>enrolled author</td><td>Validates type and size, creates <code>scan_status=pending</code></td></tr>
+    <tr><td>GET</td><td><code>/submissions/&lt;id&gt;/file/</code></td><td>scoped queryset</td><td>Authorising download; 404 for everyone else</td></tr>
+    <tr><td>GET</td><td><code>/review/&lt;id&gt;/</code></td><td>assigned reviewer</td><td>Author fields never loaded</td></tr>
+    <tr><td>POST</td><td><code>/review/&lt;id&gt;/comments/</code></td><td>assigned reviewer</td><td>HTMX partial; returns the comment list</td></tr>
+    <tr><td>POST</td><td><code>/review/&lt;id&gt;/submit/</code></td><td>assigned reviewer</td><td>Locks the assignment, validates every rubric criterion scored</td></tr>
+    <tr><td>POST</td><td><code>/submissions/&lt;id&gt;/release/</code></td><td>instructor</td><td>Guarded transition; sets <code>released_at</code></td></tr>
+    <tr><td>POST</td><td><code>/comments/&lt;id&gt;/hide/</code></td><td>instructor</td><td>Writes a <code>ModerationAction</code>; comment is retained</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/submissions/</code></td><td>token, scoped</td><td>Author sees own; instructor sees course; never cross-course</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/reviews/&lt;id&gt;/comments/</code></td><td>assigned reviewer</td><td>409 if the review is already submitted</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/audit/</code></td><td>admin</td><td>Paginated, read-only, 50 per page</td></tr>
+  </tbody>
+</table>
+
+<h2>Milestones</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Week 1 · The object model</p>
+    <h3>Drafts exist, privately</h3>
+    <p>Course, Assignment, RubricCriterion, Submission and the scoped queryset; upload validation; private storage; the download view; the permission matrix test with six actors.</p>
+    <p><strong>Demo:</strong> log in as a non-enrolled student, request a submission URL by id, show 404. Show the author downloading their own file.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 2 · Review</p>
+    <h3>Feedback can be written</h3>
+    <p>ReviewAssignment, Comment with anchors and quoted text, RubricScore, draft-save, submit-review with a completeness check, and the blind-review tests in both directions.</p>
+    <p><strong>Demo:</strong> two reviewers annotate the same draft and cannot see each other's comments; the author's page shows nothing yet.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 3 · Workflow and moderation</p>
+    <h3>Nothing happens by accident</h3>
+    <p>The transition service with 409 responses, release, hide-with-reason, the audit log, notifications with dedupe keys, and the digest task.</p>
+    <p><strong>Demo:</strong> attempt an illegal transition via <code>curl</code> and show the 409 body naming the legal moves. Release, then show the author seeing both reviews with reviewer names.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 4 · Hardening</p>
+    <h3>It can be handed over</h3>
+    <p>Accessibility pass, Docker Compose with PostgreSQL and a worker, CI, <code>.env.example</code>, seed command with three courses, ADR, README.</p>
+    <p><strong>Demo:</strong> keyboard-only run through the entire review flow, then a clean clone brought up with one command.</p>
+  </div>
+</div>
+
+<h2>Acceptance criteria</h2>
+
+<ul>
+  <li>☐ A submission belonging to another course returns 404 for every role except its instructor and the administrator's metadata view.</li>
+  <li>☐ Before release, no reviewer-facing response contains the author's display name or email; a test asserts both strings are absent.</li>
+  <li>☐ Before release, the author's page contains neither reviewer's name nor the other reviewer's comments; after release it contains both.</li>
+  <li>☐ Uploading a 12 MB file, a <code>.zip</code> renamed to <code>.pdf</code>, or a file whose magic bytes disagree with its extension is rejected with a field error.</li>
+  <li>☐ A file whose <code>scan_status</code> is <code>pending</code> or <code>failed</code> cannot be downloaded by anyone, including its author.</li>
+  <li>☐ Every transition outside <code>ALLOWED</code> returns 409 and writes no <code>ModerationAction</code>.</li>
+  <li>☐ Repeating a completed transition returns 200 and creates exactly one audit row.</li>
+  <li>☐ Submitting a review with an unscored rubric criterion returns a form error naming the criterion.</li>
+  <li>☐ Hiding a comment leaves it in the database, removes it from the author's view, and records actor, reason and timestamp.</li>
+  <li>☐ Forty comments on one review produce one notification row per recipient, and the digest sends one email.</li>
+  <li>☐ The full review flow — assign, annotate, score, submit, moderate, release — is completable with the keyboard alone.</li>
+  <li>☐ <code>docker compose up</code> from a clean clone serves the app with PostgreSQL, and CI runs Ruff, <code>pytest --cov</code> at 80% or better, and <code>check --deploy</code>.</li>
+</ul>
+
+<h2>Required engineering practices</h2>
+
+<ul>
+  <li><strong>A permission matrix, written down.</strong> Six actors × five resources in a table in the README, with each cell's expected status code, and one parametrised test per row. This single artefact is what separates a capstone that handled authorisation from one that hoped.</li>
+  <li><strong>Tests for the absence of data.</strong> Asserting that a name is <em>not</em> in a response is as important as asserting a 200. Aim for 70+ tests with at least 15 negative ones.</li>
+  <li><strong>CI on every push:</strong> Ruff, <code>makemigrations --check</code>, tests with coverage, and a Docker image build.</li>
+  <li><strong>Docker Compose</strong> with <code>web</code>, <code>db</code> and <code>worker</code>, plus a documented release step for migrations.</li>
+  <li><strong>One ADR</strong> on the file-privacy decision: reject public media, accept the streaming cost, name the presigned-URL alternative for scale.</li>
+  <li><strong>A seed command</strong> creating three courses, twelve students, six reviewers, one assignment past its review deadline and one released review — enough to demo every state in two minutes.</li>
+  <li><strong>A README</strong> with the state diagram, the permission matrix, setup, test and demo instructions, and the accessibility checklist with what you verified and how.</li>
+</ul>
+
+<h2>Stretch goals</h2>
+
+<ul>
+  <li><strong>Comment anchoring at text offsets</strong> with re-anchoring on resubmission and an explicit "orphaned comments" list. The hardest genuinely useful feature in this project.</li>
+  <li><strong>Weekly email digests</strong> with a per-user frequency preference and a working unsubscribe link that does not require login.</li>
+  <li><strong>A plagiarism-check seam:</strong> a <code>PlagiarismProvider</code> protocol with a stub implementation, a Celery task that polls for a report, and a documented failure mode when the provider is down.</li>
+  <li><strong>Grade export</strong> as CSV with a deterministic column order and a checksum column, plus a test that the totals reconcile with <code>RubricScore</code>.</li>
+</ul>
+
+<h2>Portfolio evidence</h2>
+
+<h3>What goes in the README</h3>
+<ul>
+  <li>One paragraph on the problem and the four roles, then Figure 1's state diagram redrawn for your implementation.</li>
+  <li>The <strong>permission matrix</strong> with real status codes, and a link to the parametrised test that enforces it.</li>
+  <li>The <strong>anonymity section</strong>: what is projected away, which two tests prove it, and what releases it.</li>
+  <li>The <strong>file-handling section</strong>: why drafts are not under <code>MEDIA_ROOT</code>, and how the download path changes in production.</li>
+  <li>The <strong>accessibility checklist</strong>: six criteria, each marked verified or not, with the method used.</li>
+  <li>One paragraph titled "what I would change with 10,000 submissions", naming the streaming bottleneck and the storage decision.</li>
+</ul>
+
+<h3>Two numbers to measure and quote</h3>
+<ul>
+  <li><strong>Authorisation coverage</strong> — for example "31 parametrised permission tests across 6 actors and 5 resources, 15 of which assert a 404 or the absence of a name".</li>
+  <li><strong>Notification collapse</strong> — for example "40 comments produced 1 notification row and 1 digest email; verified by <code>test_comment_storm_sends_one_digest</code>".</li>
+</ul>
+
+<h3>Five interview questions this project answers with a story</h3>
+<ol>
+  <li>"How do you implement blind review?" — projection over conditionals, and the test that asserts a name is absent.</li>
+  <li>"When do you return 403 versus 404?" — the enumeration argument and where you deliberately chose each.</li>
+  <li>"How do you stop users from doing illegal things to a workflow?" — one transition function, 409 with the legal moves, and an audit row per accepted move.</li>
+  <li>"How do you serve private files?" — authorising view, UUID storage, <code>X-Accel-Redirect</code>, and why a random filename is not a permission.</li>
+  <li>"How would you cut notification volume by 90%?" — dedupe keys, digests, and the <code>skip_locked</code> claim that makes it safe under concurrency.</li>
+</ol>
+
+<div class="callout callout--note">
+  <p class="callout__title">A note on the demo</p>
+  <p>Open with the two failures you prevented: a non-enrolled student getting 404 on a draft URL, and a reviewer's page containing no author name. Then show the illegal transition returning 409 with the legal moves listed. Feature tours impress nobody; a reviewer who sees you defend an authorisation boundary will ask about it for the rest of the interview.</p>
+</div>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.w3.org/TR/WCAG22/">WCAG 2.2</a> — read 2.4.11 (focus not obscured), 2.5.8 (target size) and 4.1.3 (status messages); those are the three this project turns on.</li>
+    <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">OWASP — Authorization Cheat Sheet</a> — the 403/404 discussion, deny-by-default and the object-reference pattern.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/files/">Django docs — Managing files</a> — storage backends, <code>FileResponse</code> and custom <code>Storage</code> classes.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/request-response/#fileresponse-objects">Django docs — <code>FileResponse</code></a> — streaming, content disposition and the headers this chapter sets.</li>
+    <li><a href="https://htmx.org/docs/#aria">HTMX docs — accessibility</a> — focus management and <code>aria-live</code> with swapped fragments.</li>
+    <li><a href="https://www.w3.org/WAI/ARIA/apg/">ARIA Authoring Practices</a> — patterns for the comment list and the rubric form.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Grade yourself against the <a href="#/p/capstone-rubric">rubric</a> before submitting. If the permission matrix is not in the README, a reviewer cannot tell that you built it.</p>
+  <a class="btn" href="#/p/capstone-rubric">Open the rubric</a>
+</footer>

@@ -1,0 +1,346 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 7 · Capstones <span class="dot"></span> <span>Week 16</span></p>
+  <h1>Rubric, presentation &amp; portfolio</h1>
+  <p class="lede">Grading in this course is public in advance. Five criteria, four bands, and a twelve-minute demo define what "production-grade" means. Read this page before Week 1 of a capstone, not the night before submission: it is the specification, and the work is easier when you know what evidence it requires.</p>
+  <ul class="meta-row">
+    <li>Capstones 1–3</li>
+    <li>12-minute demo</li>
+    <li>5 criteria × 4 bands</li>
+    <li>20 points</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What this page gives you</h2>
+  <p>By the end of this page you should be able to:</p>
+  <ul>
+    <li>Score your own submission against the same descriptors a reviewer uses, before you submit it.</li>
+    <li>Run a twelve-minute demo that shows failure handling rather than feature count.</li>
+    <li>Write a README a stranger can start the stack from, with no help from you.</li>
+    <li>Record one architecture decision in a form an interviewer recognises.</li>
+    <li>Describe the work on a CV in terms of measured outcomes rather than technologies.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Read the brief for the capstone you are building: <a href="#/p/capstone-1-tutorly">Tutorly</a>, <a href="#/p/capstone-2-pulse">Pulse</a> or <a href="#/p/capstone-3-critique">Critique</a>.</li>
+    <li>Chapters <a href="#/c/10-testing-and-quality">10</a>, <a href="#/c/12-security">12</a> and <a href="#/c/17-deployment-with-docker">17</a> complete. The rubric assumes the habits they teach, not just the vocabulary.</li>
+    <li>A public repository, a working <code>docker compose up</code>, and one hour in which you do nothing but try to break your own application.</li>
+  </ul>
+</section>
+
+<h2>How capstones are graded</h2>
+
+<p>Each criterion is scored 0–4 against observable evidence in the repository, the running system and the demo. The five scores are summed for a total out of 20 and mapped to a letter grade. There is no partial credit for effort, no attendance component and no group mark: what a reviewer can see is what you get.</p>
+
+<div class="stat-grid">
+  <div class="stat"><b>5</b><span>criteria</span></div>
+  <div class="stat"><b>4</b><span>bands each</span></div>
+  <div class="stat"><b>20</b><span>points total</span></div>
+  <div class="stat"><b>12</b><span>minutes to defend</span></div>
+</div>
+
+<p><strong>Correctness &amp; tests.</strong> Excellence means the software does what the brief says, including the paths nobody demos: the duplicate submission, the expired token, the second click on a slow form. You test at the layer where the rule lives — constraints in the database, validation in forms and serializers, permissions at the queryset and object level — and the suite fails loudly when the rule is removed. A reviewer should be able to delete one line of authorisation code and watch a test turn red.</p>
+
+<p><strong>Data model &amp; integrity.</strong> Excellence means the schema encodes the invariants instead of trusting callers. Money is integer minor units, uniqueness is a database constraint, state transitions are enforced by a check or a small service function, and indexes exist because an <code>EXPLAIN</code> asked for them. Migrations are reversible or explicitly documented as one-way, and any denormalisation is a decision with a measurement attached.</p>
+
+<p><strong>Security &amp; authorisation.</strong> Excellence means every request is authenticated, every object is authorised against the caller, and the failure mode fails closed. Cross-tenant or cross-owner access returns 404 rather than 403, secrets come from the environment, <code>manage.py check --deploy</code> is clean, and the repository's history contains no key. The criterion is not "no vulnerabilities were found"; it is "the author can explain the threat model and show the tests that pin it".</p>
+
+<p><strong>Operability &amp; deployment.</strong> Excellence means a clean clone becomes a running, migrated, seeded stack with one documented command, on PostgreSQL, as a non-root process, with static files collected and a health endpoint that actually checks dependencies. Migrations run as a release step, logs identify the request, and a rollback is a paragraph someone else could follow at 3 a.m.</p>
+
+<p><strong>Communication &amp; documentation.</strong> Excellence means a competent stranger can understand the system in ninety seconds, run it in ten minutes, and find the reasoning behind its two hardest decisions. The README states limitations rather than hiding them, the demo is rehearsed and shows a failure path, and the author answers questions with numbers and trade-offs instead of adjectives.</p>
+
+<h2>The descriptor table</h2>
+
+<p>Band 3 is the target; band 4 is what makes a reviewer remember you; bands 0–2 describe work that runs but would not survive review. Every cell states observable evidence, because "good code quality" is not gradeable and "60 tests, CI green on every push" is.</p>
+
+<table>
+  <thead>
+    <tr><th>Criterion</th><th>0 · Absent</th><th>1 · Demo</th><th>2 · Works</th><th>3 · Production-minded</th><th>4 · Exemplary</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>Correctness &amp; tests</b></td>
+      <td>Does not start, or the core flow is missing. No tests.</td>
+      <td>Happy path works locally. Under 10 tests, mostly status codes.</td>
+      <td>Main flows tested; edge cases unhandled; CI sometimes red.</td>
+      <td>60+ tests across models, forms, views, permissions; failure and duplicate paths covered; CI green on every push.</td>
+      <td>Band 3 plus query-budget or concurrency tests, a coverage gate, and a flaky-test policy.</td>
+    </tr>
+    <tr>
+      <td><b>Data model &amp; integrity</b></td>
+      <td>One table, or state in a JSON blob. No migrations.</td>
+      <td>Constraints live in views; migrations hand-edited to work.</td>
+      <td>FKs and uniques present; <code>null</code>/<code>blank</code> confusion; N+1 unchecked.</td>
+      <td>Invariants in constraints (partial unique, check); indexes justified by <code>EXPLAIN</code>; migrations reviewed.</td>
+      <td>Band 3 plus a measured denormalisation and a data migration tested at realistic scale.</td>
+    </tr>
+    <tr>
+      <td><b>Security &amp; authorisation</b></td>
+      <td>No authentication. Every visitor sees every record.</td>
+      <td>Login exists; authorisation lives in templates.</td>
+      <td><code>login_required</code> plus role checks in views; one IDOR found in review.</td>
+      <td>Scoped querysets and object checks, tests asserting 404; secrets in env; <code>check --deploy</code> clean.</td>
+      <td>Band 3 plus a threat model, rate limiting, upload validation, dependency audit in CI.</td>
+    </tr>
+    <tr>
+      <td><b>Operability &amp; deployment</b></td>
+      <td>Only <code>runserver</code>. No README, no environment file.</td>
+      <td>Runs on the author's machine after undocumented setup. Requirements are unpinned.</td>
+      <td>Docker or PaaS; <code>DEBUG</code> possibly on; migrations by hand; no health check.</td>
+      <td><code>compose up</code> from a clean clone, non-root, <code>collectstatic</code>, migrations as a release step, <code>/healthz</code>, rollback documented.</td>
+      <td>Band 3 plus staging, a post-deploy smoke test, and a restore drill with measured recovery time.</td>
+    </tr>
+    <tr>
+      <td><b>Communication &amp; documentation</b></td>
+      <td>No README. The demo is a tour of the file tree.</td>
+      <td>README lists commands. Architecture section is a list of frameworks.</td>
+      <td>Setup works if you know the project; trade-offs vague; limitations omitted.</td>
+      <td>README with diagram, decisions, limitations and a working quickstart; ADR; rehearsed 12-minute demo.</td>
+      <td>Band 3 plus a reviewer who started it unaided, and answers citing measurements.</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Grade bands: <strong>A</strong> 18–20, <strong>B</strong> 15–17, <strong>C</strong> 12–14, <strong>D</strong> 9–11, <strong>F</strong> below 9. A band-4 demo with a band-1 test suite is a B at best, intentionally: the demo is the easiest part to prepare.</p>
+
+<h2>Self-review before submission</h2>
+
+<p>Run this on a fresh clone in a fresh shell. Blocking items are pass/fail; polish items move a 3 to a 4.</p>
+
+<h3>Blocking — fix before you submit</h3>
+
+<ul>
+  <li>☐ <code>git clone</code> into an empty directory, follow the README exactly, and reach a working page without asking the author anything.</li>
+  <li>☐ <code>pytest</code> passes on that clone, and the same command passes in CI on the latest commit.</li>
+  <li>☐ <code>python manage.py migrate</code> applies cleanly to an empty database, and <code>makemigrations --check --dry-run</code> reports no missing migrations.</li>
+  <li>☐ <code>python manage.py check --deploy</code> produces no warnings under production settings.</li>
+  <li>☐ <code>git log -p | grep -E "sk_live|sk_test|SECRET_KEY="</code> returns nothing you would not publish.</li>
+  <li>☐ Every mutating view and API action denies an unauthorised caller, and a test proves it for each resource.</li>
+  <li>☐ Requesting another user's object returns 404, and that behaviour is covered by a test rather than a manual click.</li>
+  <li>☐ With <code>DEBUG=False</code>, a 404 and a deliberate 500 render your templates and leak no traceback, settings or SQL.</li>
+  <li>☐ <code>/healthz</code> returns 503 when the database is stopped, not 200.</li>
+</ul>
+
+<h3>Polish — the difference between 3 and 4</h3>
+
+<ul>
+  <li>☐ A seed command creates enough data to demo every screen in under two minutes.</li>
+  <li>☐ One ADR records the decision you would most want to defend, including the alternative you rejected.</li>
+  <li>☐ Coverage is at least 80% on the apps that hold money, permissions or state transitions, and the gate is in CI.</li>
+  <li>☐ Logs are structured and carry a request id, so one failed request can be found among thousands.</li>
+  <li>☐ The commit history reads as a sequence of decisions, not "fix", "fix again", "final".</li>
+  <li>☐ The README has a limitations section that names the first thing that would break at ten times the load.</li>
+</ul>
+
+<h2>The twelve-minute demo</h2>
+
+<p>The demo is not a tour; it is an argument that the software is trustworthy, in the order a sceptical reviewer asks for evidence. Rehearse twice with a timer. If you run over, cut features, never the failure path.</p>
+
+<table>
+  <thead>
+    <tr><th>Time</th><th>What you do</th><th>What you say</th><th>What not to say</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>0:00–2:00</td>
+      <td>One slide or one README paragraph. No clicking yet.</td>
+      <td>Who the users are, what they can do, and the one hard constraint that shaped the design — tenancy, ingestion volume or moderation.</td>
+      <td>"So this is my project." Never open with the tech stack.</td>
+    </tr>
+    <tr>
+      <td>2:00–5:00</td>
+      <td>Live happy path on seeded data: sign in, perform the core action, show the result persisting after a reload.</td>
+      <td>"A student books a slot, pays in test mode, and the booking appears in their dashboard." Narrate the state change, not the clicking.</td>
+      <td>"This part is still a bit buggy." If it is, fix it before the demo.</td>
+    </tr>
+    <tr>
+      <td>5:00–7:00</td>
+      <td>The failure path: request another user's object, replay a webhook, submit the form twice, stop the database and hit <code>/healthz</code>.</td>
+      <td>"Here is the same request as a different user. It returns 404 by design, so the object's existence is not leaked. This test pins it."</td>
+      <td>"I didn't have time to handle that." Handling it is the point.</td>
+    </tr>
+    <tr>
+      <td>7:00–9:00</td>
+      <td>The architecture figure, then one trade-off in detail.</td>
+      <td>"Shared schema with an enforced organisation id. I rejected schema-per-tenant because migrations would run per tenant and cross-tenant reporting becomes a separate service."</td>
+      <td>"It's basically just Django." That is a description of the framework, not your design.</td>
+    </tr>
+    <tr>
+      <td>9:00–11:00</td>
+      <td>CI run, test count, coverage, deploy pipeline, one log line or Sentry event.</td>
+      <td>"Seventy-four tests, 84% on billing, green on every push. Deploy is a release step that migrates then restarts, with the rollback in the README."</td>
+      <td>"The tests are mostly for coverage." Reviewers can tell.</td>
+    </tr>
+    <tr>
+      <td>11:00–12:00</td>
+      <td>Stop. Look at the reviewer.</td>
+      <td>"At 100 tenants I would move the payout report to a read replica and cache it daily. The first bottleneck is the booking write path."</td>
+      <td>Trailing off with "yeah, that's basically it".</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Demo from a clean database</p>
+  <p>Run <code>docker compose down -v &amp;&amp; docker compose up</code>, then your seed command, five minutes before the demo. It proves the seed data is sufficient and prevents demoing a row you created by hand last Tuesday. Keep a terminal, the browser and the README open.</p>
+</div>
+
+<h2>Questions you will be asked in the defence</h2>
+
+<p>These ten recur in capstone defences and junior backend interviews. Prepare two or three sentences each, with a number where one exists; the answers below are shapes, not scripts.</p>
+
+<h3>1. Why this schema?</h3>
+<p>Because the invariants live in the database, not in view code: a partial unique index makes double booking impossible, and integer minor units make the payout report reconcile. I normalised the booking and payment records and denormalised only the booking total, because the report reads it constantly and the value never changes after confirmation.</p>
+
+<h3>2. What happens at ten times the load?</h3>
+<p>The booking write path saturates first: every reservation takes a row lock on the slot, so throughput is bounded by the slowest transaction holding it. I would measure p95 for the reservation endpoint, move the payout report to a read replica, and cache the public catalogue, which is read-heavy and changes rarely.</p>
+
+<h3>3. Where is authorisation enforced?</h3>
+<p>Three places, deliberately: the queryset is scoped to the caller's organisation, the object check runs before any mutation, and constraints stop a cross-tenant row from being written at all. The template only decides what to render; if a permission bug existed there, it would be a cosmetic leak, not an access one.</p>
+
+<h3>4. What breaks first in production?</h3>
+<p>The single PostgreSQL instance, then the single worker. There is no read replica, no connection pooler, and queue depth is only visible by polling the broker. I know because I wrote it in the limitations section; the first alert I would add is queue depth above 500 for five minutes.</p>
+
+<h3>5. What did you not build, and why?</h3>
+<p>No video calling, no global marketplace search, no mobile client. Each was a non-goal in the brief and each would have doubled the surface for a feature that does not demonstrate backend engineering. The API contract is documented so a client can be built without changing the server.</p>
+
+<h3>6. How do you know it works?</h3>
+<p>Seventy-four tests, with the highest density on permissions and money, plus a query-budget test on the dashboard and a replay test that delivers the same webhook twice. CI runs lint, migrations check, the suite with a coverage floor, and a Docker build on every push.</p>
+
+<h3>7. What would you monitor?</h3>
+<p>Four signals: p95 latency per route, error rate by status class, queue depth, and payment failure rate. I would alert on sustained p95 above one second and on any rise in 5xx, and I would page for queue depth, not for CPU, because a growing queue is the failure users feel first.</p>
+
+<h3>8. How do you deploy a migration?</h3>
+<p>Expand, backfill, contract, across three releases. Add the column nullable, write to both, backfill in batches, switch reads, then drop the old column once no running code references it. The release step runs <code>migrate</code> before restarting web processes, so a rollback is a previous image tag plus a compatible schema.</p>
+
+<h3>9. What is the worst bug you shipped?</h3>
+<p>An enrolment endpoint that checked capacity and then inserted, so two simultaneous requests both passed the check. I reproduced it with two transactions, moved the check inside <code>select_for_update</code>, added a partial unique constraint as a backstop, and wrote a test that fails if the lock is removed.</p>
+
+<h3>10. Why Django?</h3>
+<p>Because auth, admin, migrations and the ORM are mature and the security defaults are good, which matters when one person is building the whole service. The cost is that the request path is opaque until you learn it, and async support is younger than FastAPI's — I would pick FastAPI for a pure streaming API and Django for anything with users, forms and an admin.</p>
+
+<h2>Writing the README</h2>
+
+<p>A reviewer decides in ninety seconds whether to trust the project. Use this order; it answers questions as they arise.</p>
+
+<ol>
+  <li><strong>What it is</strong> — one paragraph, who uses it, what problem it solves.</li>
+  <li><strong>Screenshot or short GIF</strong> — the core screen, at a readable size.</li>
+  <li><strong>Quickstart</strong> — commands only, tested on a clean clone.</li>
+  <li><strong>Architecture</strong> — one diagram and three sentences on the main components.</li>
+  <li><strong>Data model</strong> — the five central tables and the constraints that matter.</li>
+  <li><strong>API</strong> — base URL, authentication, pagination, a link to the schema.</li>
+  <li><strong>Decisions</strong> — links to the ADRs, with the hardest one summarised inline.</li>
+  <li><strong>Tests</strong> — how to run them, how many, what coverage gate, what CI does.</li>
+  <li><strong>Deployment</strong> — the release steps and the rollback.</li>
+  <li><strong>Limitations</strong> — what you did not build and what breaks first.</li>
+</ol>
+
+<p>The quickstart must be copy-pasteable. This is the shape that works for the capstones; replace names, not structure:</p>
+
+<div class="code" data-file="README.md" data-lang="bash">
+<pre><code class="language-bash">git clone https://github.com/your-username/tutorly.git
+cd tutorly
+cp .env.example .env          # defaults work for local development
+docker compose up -d --build
+docker compose exec web python manage.py migrate
+docker compose exec web python manage.py seed_demo
+
+# app:    http://localhost:8000
+# admin:  http://localhost:8000/admin
+# login:  owner@example.com / demo-password-123
+</code></pre>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">The failure that costs the most marks</p>
+  <p>A README that says "create a <code>.env</code> with your Stripe keys" and stops is not a quickstart. No reviewer has your keys. Ship <code>.env.example</code> with safe defaults, make the app start without optional integrations, and say which features need a key and what they do without one. If a reviewer cannot reach the login page in ten minutes, the tenancy work will never be seen.</p>
+</div>
+
+<h2>The architecture decision record</h2>
+
+<p>An <strong>architecture decision record</strong> (ADR) captures one decision, the context that forced it, and what you accepted by choosing it. It is the cheapest document in software and the one interviewers respond to most, because it proves you weighed alternatives. Keep it to a page, number them, and supersede rather than edit.</p>
+
+<div class="code" data-file="docs/adr/0002-shared-schema-tenancy.md" data-lang="markdown">
+<pre><code class="language-markdown"># ADR 0002 — Shared-schema multi-tenancy with an enforced organisation id
+
+- Status: Accepted
+- Date: 2027-02-11
+- Deciders: you
+
+## Context
+
+Tutorly serves competing tutoring companies from one deployment. A leak between
+tenants is a product-ending defect. We expect fewer than 50 tenants in year one,
+each with under 10,000 rows, and we need cross-tenant reporting for our own
+operations.
+
+## Decision
+
+One schema. Every tenant-owned table carries a non-null `organization_id`.
+A `TenantManager` reads the current organisation from a `ContextVar` set by
+middleware, and filters by default. Access outside a tenant context raises
+`ImproperlyConfigured`; `.unscoped()` exists only for management commands and is
+greppable in review.
+
+## Consequences
+
+- One migration path, one connection pool, trivial cross-tenant reporting.
+- Every new tenant-owned model must inherit `TenantModel`; a model that forgets
+  is a review failure, so a test asserts each one.
+- The application is responsible for isolation. A missing middleware on a new
+  entry point fails closed, which is the behaviour we want.
+- Background tasks carry `organization_id` explicitly and re-establish context.
+
+## Alternatives rejected
+
+- **Schema per tenant (`django-tenants`)**: stronger isolation, but migrations run
+  per schema, connection routing becomes request state, and reporting needs a
+  separate service. At this scale the operational cost buys nothing.
+- **Row-level security in PostgreSQL**: excellent isolation, but it duplicates the
+  policy in SQL and in the ORM, and our team's SQL fluency is lower than its
+  Python fluency.
+</code></pre>
+</div>
+
+<h2>Putting it on a CV and in an interview</h2>
+
+<p>A CV line earns an interview when it names an outcome and a constraint, not a framework. Three patterns work; each has a number because you measured something.</p>
+
+<ul>
+  <li><strong>Isolation:</strong> "Built a multi-tenant Django platform (9 models, 74 tests) that enforces tenant isolation in the ORM layer, with 23 cross-tenant tests asserting 404 by design."</li>
+  <li><strong>Performance:</strong> "Cut dashboard p95 from 840 ms to 110 ms by removing 31 N+1 queries and adding a composite index, guarded by query-budget tests in CI."</li>
+  <li><strong>Correctness:</strong> "Made payment processing idempotent against at-least-once webhooks; 100 replayed events produce exactly one invoice, verified by an automated test."</li>
+</ul>
+
+<p>Two phrases to delete from your vocabulary. <em>"Responsible for..."</em> describes a job description, not work you did; say what changed and what it measured. <em>"Used Django and PostgreSQL"</em> lists tools any candidate can list; say what the tools made possible and what you had to build yourself.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why numbers survive scrutiny</p>
+  <p>"Improved performance" invites "by how much, measured how?" — and most candidates cannot answer, which discredits the rest of the CV. "p95 from 840 ms to 110 ms, measured with <code>django-debug-toolbar</code> over 50 seeded requests" answers the follow-up before it is asked. If you lack the number, measure it before writing the line.</p>
+</div>
+
+<h2>Academic integrity and AI use</h2>
+
+<p>The capstones are where the AI policy has teeth: the defence is individual and the work is public. You may use assistants to draft code, explain an error or review a design. You may not submit a system whose failure modes you cannot predict. If a reviewer disables a permission check, you should know which test fails and why; if you cannot name it, the code is not yours yet.</p>
+
+<p>Two habits keep this honest and make you faster. Retype generated code instead of pasting it, because typing forces you to read each line. And for every assistant-written function, write the test yourself before you run the function — that is where the understanding lives, and it is also exactly what an interviewer will probe.</p>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://sre.google/sre-book/table-of-contents/">Google — Site Reliability Engineering</a> — free online; chapters 3 and 4 explain why p95 and error rate are the signals that matter.</li>
+    <li><a href="https://adr.github.io/">Architecture Decision Records</a> — the format, the tooling and examples from real projects.</li>
+    <li><a href="https://keepachangelog.com/en/1.1.0/">Keep a Changelog</a> — a release-notes format reviewers recognise instantly.</li>
+    <li><a href="https://www.conventionalcommits.org/en/v1.0.0/">Conventional Commits</a> — makes a commit history readable, which is graded under communication.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/">Django deployment checklist</a> — the authoritative version of the blocking list above.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Score yourself against the descriptor table before you submit. If you would not give the work a 3 on tests and a 3 on security, neither will a reviewer.</p>
+  <a class="btn" href="#/p/capstone-1-tutorly">Back to the capstones</a>
+</footer>

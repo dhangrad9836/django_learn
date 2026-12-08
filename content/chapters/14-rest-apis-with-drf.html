@@ -1,0 +1,977 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 5 · Services <span class="dot"></span> <span>Week 14</span></p>
+  <h1>REST APIs with Django REST Framework</h1>
+  <p class="lede">CampusHub currently speaks one language: HTML for browsers. This chapter adds a second, narrower language for programs — a versioned JSON API with token authentication, permission classes that hold up under review, filtering and pagination that do not melt the database, and a generated OpenAPI schema you can hand to a mobile developer. The interesting part is not the serializers. It is deciding what a client is allowed to ask for.</p>
+  <ul class="meta-row">
+    <li>Chapter 14</li>
+    <li>Advanced</li>
+    <li>135 minutes</li>
+    <li>CampusHub v1.4</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Explain which REST constraints you are honouring and which you are pragmatically bending, and why versioning is one of the bends.</li>
+    <li>Describe DRF's request pipeline — parser, authenticator, throttle, permission, view, serializer, renderer — and say where a 403 is produced before your code runs.</li>
+    <li>Write serializers that validate at the boundary and keep privileged fields out of client input.</li>
+    <li>Choose between session, token and JWT authentication for a given client, and justify the choice with a revocation story.</li>
+    <li>Write a custom permission class and explain why scoping <code>get_queryset</code> matters more than <code>has_object_permission</code>.</li>
+    <li>Add filtering, ordering, pagination, throttling and a versioned URL prefix without breaking existing clients.</li>
+    <li>Publish an OpenAPI schema and Swagger UI, and keep the schema valid in CI.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>CampusHub v1.3 is running: custom <code>accounts.User</code>, permissions, tests, split settings and cached course lists.</li>
+    <li>You can read the <code>catalog</code> models without help, and you know what <code>select_related</code> prevents.</li>
+    <li>Install the API stack into the active virtual environment:</li>
+  </ul>
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install "djangorestframework~=3.18" "djangorestframework-simplejwt~=5.5" "django-filter~=24.3" "drf-spectacular~=0.28"
+python -m pip freeze &gt; requirements.txt
+</code></pre>
+  </div>
+</section>
+
+<h2>An API is a contract, not a second website</h2>
+
+<p>An HTML page and an API endpoint can read the same rows and return the same information, but they are sold to different customers. A page is read by a human through a browser that already knows how to render it. An endpoint is read by code someone else wrote, on a release schedule you do not control. That asymmetry drives every decision in this chapter: the response shape is a promise, the status codes are part of the interface, and a field you add by accident becomes something a client depends on.</p>
+
+<p><strong>REST</strong> — Representational State Transfer — is Roy Fielding's 2000 description of the architecture that made the web scale. It is not a standard and it is not a JSON convention. Its constraints are worth knowing because they explain why the API looks the way it does:</p>
+
+<ul>
+  <li><strong>Client–server</strong>: the client does not know how data is stored; the server does not know how data is displayed.</li>
+  <li><strong>Stateless</strong>: each request carries everything needed to answer it. No per-client session state on the server besides the credential itself.</li>
+  <li><strong>Cacheable</strong>: responses declare whether they may be reused. This is what <code>Cache-Control</code> and <code>ETag</code> are for.</li>
+  <li><strong>Uniform interface</strong>: resources are named by URLs, manipulated through representations, and described by self-descriptive messages.</li>
+  <li><strong>Layered system</strong>: a proxy, gateway or CDN may sit between client and server without the client noticing.</li>
+</ul>
+
+<p>Two of those are routinely bent. Almost every "REST API" keeps server-side sessions for browser clients, and almost none implement HATEOAS — responses do not include links that tell the client what it may do next. That is fine as long as you know it: what you are building is a resource-oriented JSON API with a documented schema, and its most important properties are <em>predictability</em> and <em>backwards compatibility</em>.</p>
+
+<table>
+  <thead>
+    <tr><th>Question</th><th>HTML app</th><th>JSON API</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Who consumes it?</td><td>A browser rendering a document</td><td>Code you did not write</td></tr>
+    <tr><td>What is the contract?</td><td>The visible page and its forms</td><td>Status codes, field names, types</td></tr>
+    <tr><td>How are errors shown?</td><td>An HTML page with a message</td><td>A machine-readable body with a 4xx status</td></tr>
+    <tr><td>How do you change it?</td><td>Redesign the page</td><td>Additive change, or a new version prefix</td></tr>
+    <tr><td>What breaks clients?</td><td>Little</td><td>Renaming a field, changing a type, removing an endpoint</td></tr>
+  </tbody>
+</table>
+
+<h2>What DRF adds to Django</h2>
+
+<p>Django can return JSON with <code>JsonResponse</code>, and for one endpoint that is the right tool. The moment you need authentication, permissions, pagination, content negotiation and validation that produces consistent error bodies, you are writing a framework. <strong>Django REST Framework</strong> is the one the ecosystem settled on; it is a thin layer that reuses Django's ORM, views, settings and test client.</p>
+
+<figure class="figure">
+<pre class="diagram">POST /api/v1/enrollments/enroll/          Content-Type: application/json
+   │
+   ▼
+┌──────────────────────────────────────────────────────────┐
+│ 1. Parser      JSONParser      → request.data (dict)     │
+│ 2. Auth        Session / Token → request.user            │
+│ 3. Throttle    Anon / User rate → 429 if exceeded        │
+│ 4. Permission  IsAuthenticated → 403 before your view    │
+│ 5. View        serializer.is_valid() → service → model   │
+│ 6. Serializer  instance → primitive dict                 │
+│ 7. Renderer    JSONRenderer → bytes + Content-Type       │
+└──────────────────────────────────────────────────────────┘</pre>
+  <figcaption><b>Figure 1.</b> Steps 1–4 happen before a single line of your view body runs. When an API "ignores" your permission check, the check is usually in the wrong step.</figcaption>
+</figure>
+
+<p>Every step is replaceable through settings, which is the real reason to use DRF: you inherit a set of defaults that security reviewers already trust, and you change only what your application actually needs.</p>
+
+<h2>Serializers: the boundary object</h2>
+
+<p>A <strong>serializer</strong> does two jobs that are easy to conflate. On the way in it converts a parsed payload into validated Python objects. On the way out it converts model instances into primitives that a renderer can turn into JSON. Both directions are a boundary, and boundaries are where trust is decided.</p>
+
+<p><code>ModelSerializer</code> generates fields from a model. That convenience is also a hazard: <code>fields = "__all__"</code> means every column the model gains next month is silently writable by every client. Write the field list explicitly, and mark privileged fields read-only.</p>
+
+<div class="code" data-file="api/serializers.py (part 1)" data-lang="python">
+<pre><code class="language-python">from rest_framework import serializers
+
+from catalog.models import Course, Enrollment
+
+
+class CourseSerializer(serializers.ModelSerializer):
+    department = serializers.StringRelatedField(read_only=True)
+    term = serializers.SlugRelatedField(slug_field="code", read_only=True)
+    lecturer = serializers.StringRelatedField(read_only=True)
+    seats_remaining = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Course
+        fields = [
+            "id",
+            "code",
+            "title",
+            "slug",
+            "description",
+            "credits",
+            "capacity",
+            "seats_remaining",
+            "is_published",
+            "department",
+            "term",
+            "lecturer",
+        ]
+        read_only_fields = ["slug"]
+
+    def validate_capacity(self, value: int) -&gt; int:
+        course = self.instance
+        if course is not None:
+            enrolled = course.enrollments.filter(
+                status=Enrollment.Status.ENROLLED
+            ).count()
+            if value &lt; enrolled:
+                raise serializers.ValidationError(
+                    "Capacity cannot drop below the number of enrolled students."
+                )
+        return value
+</code></pre>
+</div>
+
+<p>Four decisions in that class are worth naming, because each one is a bug you are not writing:</p>
+
+<ol>
+  <li><strong><code>fields</code> is a list, not <code>"__all__"</code>.</strong> A new column in <code>Course</code> cannot leak into the API without someone editing this file.</li>
+  <li><strong><code>lecturer</code> is read-only.</strong> If a client could set it, any lecturer could assign a course to a colleague and then edit it through the object permission. Ownership comes from the session, never from the payload.</li>
+  <li><strong>Related objects are flattened.</strong> <code>department</code> and <code>term</code> arrive as strings, not as nested objects with their own URLs. Flattening keeps payloads small and reduces the number of queries a consumer can trigger. Nest when the client genuinely needs the related object in the same round trip.</li>
+  <li><strong>Validation is attached to the field it concerns</strong> (<code>validate_capacity</code>), so the error body names <code>capacity</code> and a forms client can highlight the right input.</li>
+</ol>
+
+<div class="callout callout--deep">
+  <p class="callout__title">What <code>is_valid()</code> actually runs</p>
+  <p><code>serializer.is_valid()</code> walks the fields in declaration order and, for each, runs the field's own validators (type, <code>max_length</code>, <code>min_value</code>, <code>required</code>), then <code>to_internal_value</code>, then your <code>validate_&lt;field&gt;</code> method. Only when every field passes does it call <code>validate()</code> with the whole dictionary, which is where cross-field rules belong — a start date after an end date, or a capacity against the term. Errors are collected into a dictionary keyed by field name and raised once as <code>ValidationError</code>, which is why a client gets every problem in one 400 instead of one per round trip. If you call <code>is_valid()</code> without <code>raise_exception=True</code>, DRF does <em>not</em> raise; <code>serializer.errors</code> is populated and <code>serializer.save()</code> will raise <code>AssertionError: You must call .is_valid() before accessing .data</code> if you then read <code>.data</code>. Use <code>raise_exception=True</code> in API code and let DRF build the 400 body.</p>
+</div>
+
+<p>Enrolment shows why serializers are not the right home for every rule. Capacity is a concurrency problem, not a validation problem: two students can pass validation at the same instant and the second must still be rejected. That logic already lives in <code>catalog.services.enroll_student</code>, behind a row lock, from <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a>. The serializer's job is to translate the service's exception into an HTTP response, not to re-implement the rule.</p>
+
+<div class="code" data-file="api/serializers.py (part 2)" data-lang="python">
+<pre><code class="language-python">from catalog.services import EnrollmentError, enroll_student
+
+
+class EnrollmentSerializer(serializers.ModelSerializer):
+    student = serializers.StringRelatedField(read_only=True)
+    course = serializers.SlugRelatedField(slug_field="slug", read_only=True)
+
+    class Meta:
+        model = Enrollment
+        fields = ["id", "student", "course", "status", "enrolled_at"]
+        read_only_fields = ["status", "enrolled_at"]
+
+
+class EnrollmentCreateSerializer(serializers.Serializer):
+    course = serializers.SlugRelatedField(
+        queryset=Course.objects.all(), slug_field="slug"
+    )
+
+    def validate_course(self, course: Course) -&gt; Course:
+        if not course.is_published:
+            raise serializers.ValidationError("This course is not open for enrolment.")
+        return course
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        try:
+            return enroll_student(
+                student=request.user, course=validated_data["course"]
+            )
+        except EnrollmentError as exc:
+            raise serializers.ValidationError({"course": str(exc)}) from exc
+</code></pre>
+</div>
+
+<p>Two serializers, two jobs. <code>EnrollmentSerializer</code> is a read shape: what an enrolment looks like on the way out. <code>EnrollmentCreateSerializer</code> is a write shape: the only accepted input is a course slug, and the student is taken from the authenticated request. Clients cannot enrol somebody else, because there is no field in which to name somebody else. That is a design property, not a runtime check, and design properties do not get forgotten during a refactor.</p>
+
+<h2>Authentication: three mechanisms, one question</h2>
+
+<p>Authentication answers "who is calling". DRF ships several mechanisms and expects you to pick; the deciding question is <em>who holds the credential and how does it get revoked</em>.</p>
+
+<table>
+  <thead>
+    <tr><th>Mechanism</th><th>Credential travels in</th><th>Good for</th><th>Revocation</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>SessionAuthentication</code></td><td>Session cookie, CSRF token required for writes</td><td>The same-origin browser client; the browsable API while logged in</td><td>Delete the session row</td></tr>
+    <tr><td><code>TokenAuthentication</code></td><td><code>Authorization: Token &lt;key&gt;</code></td><td>Scripts, server-to-server, a mobile app you control</td><td>Delete the token row; one token per user by default</td></tr>
+    <tr><td><code>JWTAuthentication</code> (simplejwt)</td><td><code>Authorization: Bearer &lt;jwt&gt;</code></td><td>Mobile and SPA clients needing short-lived credentials without a DB lookup per request</td><td>Hard: tokens are valid until they expire unless you add a denylist</td></tr>
+  </tbody>
+</table>
+
+<p>CampusHub keeps session auth for its HTML views and adds token auth for API clients. That is the smallest change that makes the API usable from <code>curl</code> and from a future mobile app, and it preserves the CSRF protection that session cookies need. Tokens in DRF are opaque database rows: they do not expire by default, so a leaked token is valid until someone deletes it. Chapter 12's review checklist should therefore include "tokens are rotated on password change"; <code>rest_framework.authtoken</code> does not do that for you.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">403 where you expected 401</p>
+  <p>Request <code>/api/v1/enrollments/</code> without credentials and you get <code>403 Forbidden</code>, not <code>401 Unauthorized</code>. DRF returns 401 only if the first authenticator in <code>DEFAULT_AUTHENTICATION_CLASSES</code> defines an <code>authenticate_header()</code>. <code>SessionAuthentication</code> does not (there is no <code>WWW-Authenticate</code> challenge for a cookie), so DRF falls back to 403. Put <code>TokenAuthentication</code> first and the same request returns <code>401</code> with <code>WWW-Authenticate: Token</code>. Neither is wrong; what matters is that your client knows which one to expect, because the two trigger different retry logic.</p>
+</div>
+
+<h2>Permissions: the part that gets audited</h2>
+
+<p>Django's model permissions answer "may this user add a course at all". They cannot answer "may this user edit <em>this</em> course", because that depends on the row. DRF splits the two: <code>has_permission</code> runs before the view method and sees only the request, and <code>has_object_permission</code> runs when a generic view calls <code>get_object()</code> and sees the instance.</p>
+
+<div class="code" data-file="api/permissions.py" data-lang="python">
+<pre><code class="language-python">from rest_framework.permissions import SAFE_METHODS, BasePermission
+
+
+class IsLecturerOrReadOnly(BasePermission):
+    message = "Only lecturers can modify the catalogue."
+
+    def has_permission(self, request, view) -&gt; bool:
+        if request.method in SAFE_METHODS:
+            return True
+        user = request.user
+        return bool(user and user.is_authenticated and user.is_lecturer)
+
+    def has_object_permission(self, request, view, obj) -&gt; bool:
+        if request.method in SAFE_METHODS:
+            return True
+        return obj.lecturer_id == request.user.id or request.user.is_superuser
+</code></pre>
+</div>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Object permissions never filter a list</p>
+  <p><code>has_object_permission</code> is only consulted by views that fetch a single object — <code>retrieve</code>, <code>update</code>, <code>partial_update</code>, <code>destroy</code>. A <code>list</code> action returns a queryset and never calls it. So if you rely on the permission class alone, <code>GET /api/v1/courses/</code> happily returns every lecturer's unpublished drafts, and a reviewer will find it in ten minutes. The rule to memorise: <strong>object permissions guard actions; querysets guard collections</strong>. Write both, and write a test that asserts the list endpoint does not leak.</p>
+</div>
+
+<p>That is why <code>CourseViewSet.get_queryset</code> branches on the caller. It is not an optimisation; it is the authorisation boundary for the collection.</p>
+
+<div class="code" data-file="api/views.py (the queryset boundary)" data-lang="python">
+<pre><code class="language-python">def get_queryset(self):
+    queryset = Course.objects.select_related("term", "department", "lecturer")
+    user = self.request.user
+    if user.is_authenticated and user.is_lecturer:
+        return queryset
+    return queryset.filter(is_published=True)
+</code></pre>
+</div>
+
+<p>Note the shape of the check: the permissive branch is narrow and explicit, and the default is restrictive. When you invert that — filter out what is forbidden — every new visibility rule has to be added in every view, and one omission leaks. Start closed.</p>
+
+<h2>From <code>APIView</code> to a router</h2>
+
+<p>DRF's view hierarchy is a ladder. Each rung removes boilerplate and removes control, and you should be able to say what you gave up.</p>
+
+<div class="code" data-file="api/views.py (three rungs, abbreviated)" data-lang="python">
+<pre><code class="language-python">from rest_framework.response import Response
+from rest_framework.views import APIView
+
+
+class CourseListAPIView(APIView):
+    """Rung 1: you write everything. Clear, repetitive."""
+
+    def get(self, request):
+        courses = Course.objects.filter(is_published=True)
+        return Response(CourseSerializer(courses, many=True).data)
+
+
+from rest_framework import generics
+
+
+class CourseListCreateView(generics.ListCreateAPIView):
+    """Rung 2: querying, pagination, validation and status codes are handled."""
+
+    queryset = Course.objects.select_related("term", "department")
+    serializer_class = CourseSerializer
+    permission_classes = [IsLecturerOrReadOnly]
+
+
+from rest_framework import viewsets
+
+
+class CourseViewSet(viewsets.ModelViewSet):
+    """Rung 3: the router generates list, detail, create, update, delete URLs."""
+
+    serializer_class = CourseSerializer
+    permission_classes = [IsLecturerOrReadOnly]
+    lookup_field = "slug"
+
+    def get_queryset(self):
+        return Course.objects.select_related("term", "department", "lecturer")
+</code></pre>
+</div>
+
+<p><code>ModelViewSet</code> maps six actions onto five routes. The router derives URL names from the basename: <code>course-list</code>, <code>course-detail</code>, and for custom actions <code>course-&lt;action&gt;</code>. That naming is the contract your tests and templates use, so choose the basename deliberately — <code>basename="course"</code>, not the default guess, so renaming the model later does not silently rewrite your URL names.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The router and the slug</p>
+  <p>Set <code>lookup_field = "slug"</code> on the viewset but forget it in a hand-written <code>reverse()</code>, or point a hyperlinked field at the wrong view, and Django raises <code>ImproperlyConfigured: Expected view CourseViewSet to be called with a URL keyword argument named "pk". Fix your URL conf, or set the `.lookup_field` attribute on the view correctly.</code> The URL the router generated wants <code>slug=…</code>; your call supplied <code>pk=…</code>. The fix is always in the caller's keyword arguments, not in the router.</p>
+</div>
+
+<h2>Pagination, filtering and ordering</h2>
+
+<p>An endpoint that returns every row works on a demo database and fails on a real one. <strong>Pagination</strong> is the difference between a response that fits in memory and one that times out under load, and it is also a safety property: without it, <code>GET /courses/</code> is an unbounded query any anonymous client can trigger. Set a global default and make page size opt-in with a hard ceiling.</p>
+
+<div class="code" data-file="config/settings/base.py (REST_FRAMEWORK excerpt)" data-lang="python">
+<pre><code class="language-python">REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.SessionAuthentication",
+        "rest_framework.authentication.TokenAuthentication",
+    ],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticatedOrReadOnly",
+    ],
+    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 20,
+    "DEFAULT_FILTER_BACKENDS": [
+        "django_filters.rest_framework.DjangoFilterBackend",
+        "rest_framework.filters.SearchFilter",
+        "rest_framework.filters.OrderingFilter",
+    ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {"anon": "60/hour", "user": "1000/day"},
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+}
+</code></pre>
+</div>
+
+<p><code>PageNumberPagination</code> is the right default: simple, cache-friendly, and it gives clients a <code>count</code> they can display. For very large tables, page numbers degrade — the database still has to skip <code>offset</code> rows — and <code>CursorPagination</code> is the honest answer, at the cost of not being able to jump to page 7. Choose by table size and by whether the UI needs a page count.</p>
+
+<p>Filtering belongs in a <code>FilterSet</code>, not in <code>get_queryset</code>, so the allowed parameters are declared in one place and appear in the schema. Restrict which fields clients may order by; ordering by an unindexed column is a denial-of-service vector dressed as a feature.</p>
+
+<div class="code" data-file="api/views.py (filter and viewset configuration)" data-lang="python">
+<pre><code class="language-python">import django_filters
+from django_filters import rest_framework as filters
+
+from catalog.models import Course
+
+
+class CourseFilter(filters.FilterSet):
+    term = django_filters.CharFilter(field_name="term__code", lookup_expr="iexact")
+    department = django_filters.CharFilter(
+        field_name="department__code", lookup_expr="iexact"
+    )
+    min_credits = django_filters.NumberFilter(field_name="credits", lookup_expr="gte")
+
+    class Meta:
+        model = Course
+        fields = ["term", "department", "min_credits"]
+
+
+class CourseViewSet(viewsets.ModelViewSet):
+    serializer_class = CourseSerializer
+    permission_classes = [IsLecturerOrReadOnly]
+    lookup_field = "slug"
+    filterset_class = CourseFilter
+    filter_backends = [
+        filters.DjangoFilterBackend,
+        rest_framework.filters.SearchFilter,
+        rest_framework.filters.OrderingFilter,
+    ]
+    search_fields = ["code", "title", "description"]
+    ordering_fields = ["code", "title", "credits", "created_at"]
+    ordering = ["code"]
+</code></pre>
+</div>
+
+<p>One request now looks like <code>/api/v1/courses/?department=CS&amp;min_credits=3&amp;search=algorithms&amp;ordering=-credits&amp;page=2</code>. Every parameter is declared, every parameter is bounded by the schema, and the query still runs through <code>select_related</code>.</p>
+
+<h2>Versioning, status codes and error shapes</h2>
+
+<p>Versioning is not a REST constraint; it is a concession to the fact that clients upgrade on their own schedule. The cheapest scheme that works is a URL prefix — <code>/api/v1/</code> — because it is visible in logs, obvious in a browser, and trivial to route. Put the prefix in the project URLconf, not in the app, so the app can be mounted at <code>/api/v2/</code> later without edits.</p>
+
+<p>Status codes are part of the contract. Clients branch on them, so "200 with an error field" is a bug even when the body is informative.</p>
+
+<table>
+  <thead>
+    <tr><th>Code</th><th>When</th><th>CampusHub example</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>200</code></td><td>Read or update succeeded</td><td><code>GET /courses/</code>, <code>PATCH /courses/x/</code></td></tr>
+    <tr><td><code>201</code></td><td>Resource created; <code>Location</code> may be set</td><td>Successful enrolment</td></tr>
+    <tr><td><code>204</code></td><td>Success, no body</td><td><code>DELETE</code> of an enrolment</td></tr>
+    <tr><td><code>400</code></td><td>Payload failed validation</td><td>Missing <code>course</code>, capacity full</td></tr>
+    <tr><td><code>401</code> / <code>403</code></td><td>No credential / credential lacks permission</td><td>Anonymous write, student editing a course</td></tr>
+    <tr><td><code>404</code></td><td>No such resource, or you may not know it exists</td><td>Unknown slug</td></tr>
+    <tr><td><code>409</code></td><td>Conflict with current state</td><td>Duplicate enrolment (if you choose conflict over validation)</td></tr>
+    <tr><td><code>429</code></td><td>Throttled; includes <code>Retry-After</code></td><td>More than 60 anonymous requests an hour</td></tr>
+  </tbody>
+</table>
+
+<p><code>PUT</code> replaces a representation and is idempotent: sending it twice leaves the same state. <code>PATCH</code> changes the fields present in the body and is what a form should use, because a client that only edits a title should not have to resend <code>capacity</code> and risk clearing it. DRF implements the distinction with <code>partial=True</code>, which <code>partial_update</code> passes for you.</p>
+
+<p>DRF's default error body is a dictionary keyed by field, with <code>non_field_errors</code> for rules that span fields. Keep it. A custom envelope like <code>{"error": {"code": …, "message": …}}</code> is defensible, but only if it is applied everywhere — including the 404 and 403 that DRF generates before your serializer runs.</p>
+
+<h2>Throttling and documentation</h2>
+
+<p><strong>Throttling</strong> is rate limiting expressed as a permission. DRF's built-in throttles use the cache backend, so the counters are shared across workers if the cache is shared — another reason <a href="#/c/13-performance-and-caching">Chapter 13</a>'s Redis configuration matters in production. A throttle is not a security control against a determined attacker; it is a control against accidental load and credential stuffing, and it belongs alongside, not instead of, the review checklist.</p>
+
+<p><strong>Documentation</strong> is the deliverable that makes an API usable. <code>drf-spectacular</code> reads your serializers, viewsets and filters, and generates an OpenAPI 3 schema. Serve it and a Swagger UI next to the API, and validate it in CI so a broken serializer fails the build rather than a client's integration test.</p>
+
+<div class="code" data-file="config/urls.py (additions)" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("api/v1/", include("api.urls")),
+    path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
+    path(
+        "api/docs/",
+        SpectacularSwaggerView.as_view(url_name="schema"),
+        name="swagger-ui",
+    ),
+]
+</code></pre>
+</div>
+
+<p>Two conventions make the generated schema trustworthy. First, put <code>@extend_schema</code> on any action whose request and response bodies differ from the serializer's default — the <code>enroll</code> action takes a course slug and returns an enrolment, which no automatic guess can infer. Second, run <code>python manage.py spectacular --file schema.yml --validate --fail-on-warn</code> in CI. A schema that fails validation is an API that cannot be generated, which usually means a serializer references a field that does not exist.</p>
+
+<h2>Testing an API is testing its contract</h2>
+
+<p>The tests you wrote in <a href="#/c/10-testing-and-quality">Chapter 10</a> apply unchanged; only the client changes. Assert the status code, the shape of the body, and the security property — never the exact string of an error message.</p>
+
+<div class="code" data-file="tests/test_api.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+from rest_framework.authtoken.models import Token
+from rest_framework.test import APIClient
+
+from tests.factories import CourseFactory, EnrollmentFactory, UserFactory
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def api() -&gt; APIClient:
+    return APIClient()
+
+
+def test_catalogue_is_public_but_drafts_are_not(api):
+    CourseFactory(is_published=True)
+    CourseFactory(is_published=False)
+
+    response = api.get(reverse("course-list"))
+
+    assert response.status_code == 200
+    assert response.data["count"] == 1
+
+
+def test_lecturer_sees_drafts_in_the_list(api):
+    lecturer = UserFactory(role="lecturer")
+    CourseFactory(is_published=False, lecturer=lecturer)
+    api.force_authenticate(lecturer)
+
+    assert api.get(reverse("course-list")).data["count"] == 1
+
+
+def test_student_cannot_patch_a_course(api):
+    course = CourseFactory(is_published=True)
+    api.force_authenticate(UserFactory())
+
+    response = api.patch(
+        reverse("course-detail", kwargs={"slug": course.slug}),
+        {"title": "Hijacked"},
+        format="json",
+    )
+
+    assert response.status_code == 403
+
+
+def test_anonymous_write_is_forbidden(api):
+    response = api.post(reverse("course-list"), {"title": "Ghost"}, format="json")
+    assert response.status_code == 403
+
+
+def test_student_can_enrol_with_a_token(api):
+    student = UserFactory()
+    course = CourseFactory(is_published=True, capacity=10)
+    token = Token.objects.create(user=student)
+    api.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    response = api.post(
+        reverse("enrollment-enroll"), {"course": course.slug}, format="json"
+    )
+
+    assert response.status_code == 201
+    assert response.data["status"] == "enrolled"
+
+
+def test_student_cannot_enrol_twice(api):
+    enrollment = EnrollmentFactory()
+    api.force_authenticate(enrollment.student)
+
+    response = api.post(
+        reverse("enrollment-enroll"),
+        {"course": enrollment.course.slug},
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert "course" in response.data
+</code></pre>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>The course list currently exposes <code>capacity</code> but a client has to compute remaining seats itself, and an unpublished course is invisible to students in the list but still reachable by slug. Fix both, and prove it with a test that a student gets 403 (not 404) on an unpublished course — then decide whether 403 is actually the answer you want.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p><code>seats_remaining</code> is already a property on <code>Course</code> from Chapter 10, so <code>serializers.IntegerField(read_only=True)</code> picks it up. For the detail endpoint, the queryset is the boundary: filter it, and an unpublished course becomes a 404 because <code>get_object_or_404</code> never finds it. That is the better answer — a 403 confirms the row exists.</p>
+    <div class="code" data-file="api/views.py (detail scoping)" data-lang="python">
+<pre><code class="language-python">def get_queryset(self):
+    queryset = Course.objects.select_related("term", "department", "lecturer")
+    user = self.request.user
+    if user.is_authenticated and user.is_lecturer:
+        return queryset
+    return queryset.filter(is_published=True)
+
+
+def test_unpublished_course_is_a_404_for_students(api):
+    course = CourseFactory(is_published=False)
+    api.force_authenticate(UserFactory())
+
+    response = api.get(reverse("course-detail", kwargs={"slug": course.slug}))
+
+    assert response.status_code == 404
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="14">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A student PATCHes their own enrolment and changes <code>status</code> from <code>waitlisted</code> to <code>enrolled</code>. Which change prevents this?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Adding <code>IsAuthenticated</code> to the viewset</button>
+      <button type="button" class="quiz__opt" data-opt="b">Listing <code>status</code> in <code>read_only_fields</code></button>
+      <button type="button" class="quiz__opt" data-opt="c">Setting <code>lookup_field = "slug"</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">Enabling <code>PageNumberPagination</code></button>
+    </div>
+    <p class="quiz__explain">Authentication already succeeded — the student is allowed to touch their own enrolment, just not that field. <code>read_only_fields</code> removes <code>status</code> from the accepted input, so the PATCH silently ignores it. Only the enrolment service should promote a waitlisted student, because it must check capacity under a lock.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Why can a list endpoint leak rows that <code>has_object_permission</code> would deny?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Because <code>list</code> uses a different serializer</button>
+      <button type="button" class="quiz__opt" data-opt="b">Because permissions only apply to POST</button>
+      <button type="button" class="quiz__opt" data-opt="c">Because <code>list</code> never calls <code>get_object()</code>, so object permissions never run</button>
+      <button type="button" class="quiz__opt" data-opt="d">Because <code>IsAuthenticatedOrReadOnly</code> disables object checks</button>
+    </div>
+    <p class="quiz__explain"><code>has_object_permission</code> is invoked by <code>get_object()</code>, which only detail routes use. A queryset is filtered by the database, so the only correct place for collection-level authorisation is <code>get_queryset()</code> (or a filter backend).</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> A mobile client needs credentials that can be revoked immediately when a phone is lost. Which choice is best?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">DRF <code>TokenAuthentication</code>, with the token row deleted on revocation</button>
+      <button type="button" class="quiz__opt" data-opt="b">A long-lived JWT with no denylist</button>
+      <button type="button" class="quiz__opt" data-opt="c">Session cookies shared with the mobile app</button>
+      <button type="button" class="quiz__opt" data-opt="d">HTTP Basic auth over the API</button>
+    </div>
+    <p class="quiz__explain">Tokens are database rows: delete one and the next request fails immediately. A JWT is self-contained and valid until expiry unless you run a denylist — which reintroduces the database lookup you were avoiding. Session cookies need a browser's cookie jar and CSRF handling, and Basic auth resends the password on every request.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Which response is correct for a successful enrolment created by <code>POST /api/v1/enrollments/enroll/</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>200</code> with the new enrolment</button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>202</code> with the new enrolment</button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>204</code> with no body</button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>201</code> with the new enrolment and a <code>Location</code> header</button>
+    </div>
+    <p class="quiz__explain">A new resource was created, so 201 is the honest code; <code>Location</code> tells the client where it lives. 200 hides the creation, 202 promises asynchronous work that already finished, and 204 discards the representation the client needs to show the result.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">5</span> What does <code>GET /api/v1/courses/?ordering=-credits&amp;page=2</code> require to work?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A custom <code>APIView</code> for each ordering</button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>OrderingFilter</code> with <code>credits</code> in <code>ordering_fields</code>, plus a pagination class</button>
+      <button type="button" class="quiz__opt" data-opt="c">A database view sorted by credits</button>
+      <button type="button" class="quiz__opt" data-opt="d">Nothing; DRF allows ordering by any model field by default</button>
+    </div>
+    <p class="quiz__explain">DRF does not sort for you, and it deliberately refuses to order by arbitrary fields — an unindexed or expensive column would let any anonymous client trigger a slow query. <code>ordering_fields</code> is the allowlist, and pagination supplies the <code>page</code> parameter.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Call <code>/api/v1/courses/</code> three ways: anonymous with <code>curl</code>, anonymous in a browser, and with a token. Write down the status code, the <code>Content-Type</code>, and the top-level keys of each body. Then change the order of <code>DEFAULT_AUTHENTICATION_CLASSES</code> and record what changes for an unauthenticated <code>POST</code>.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Expose dropping a course. Add a <code>@action(detail=True, methods=["post"], url_path="drop")</code> to <code>EnrollmentViewSet</code> that calls <code>catalog.services.drop_course</code> for the requesting student only, returns <code>200</code> with the updated enrolment, and returns <code>400</code> with a field error if the service raises <code>EnrollmentError</code>. Write three tests: own enrolment succeeds, another student's enrolment is a 404, dropping twice is a 400 with no state change.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Add cursor pagination to the enrolment list and explain in your README why it is a better fit than page numbers for a table that grows during the term. Then add an <code>ETag</code>-based conditional GET for the course detail endpoint, return <code>304</code> when the representation has not changed, and measure the bytes saved with <code>curl -H "If-None-Match: …" -i</code>. This is the caching constraint from the top of the chapter, implemented.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.4</h2>
+  <p class="build__tag">campus_hub → api/, config/urls.py, config/settings/base.py, tests/test_api.py</p>
+
+  <p>This version adds the <code>api</code> app, a versioned URL prefix, token authentication, two viewsets, a permission class, filtering and ordering, throttling, and a generated schema. Nothing in the HTML app changes; the API is an additional surface over the same models and the same service layer.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Create the app and install the stack</p>
+      <p>The packages were installed in the prerequisites; this records them and creates the app.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py startapp api
+python -m pip install "djangorestframework~=3.18" "django-filter~=24.3" "drf-spectacular~=0.28"
+python -m pip freeze &gt; requirements.txt
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Register the apps and API settings</p>
+      <p>Add the four entries to <code>INSTALLED_APPS</code> in <code>config/settings/base.py</code>, then append the two dictionaries. If your settings package is still <code>campus_hub/settings/</code>, the contents are identical.</p>
+      <div class="code" data-file="config/settings/base.py" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS = [
+    # … Django and third-party apps already present …
+    "rest_framework",
+    "rest_framework.authtoken",
+    "django_filters",
+    "drf_spectacular",
+    "accounts",
+    "catalog",
+    "api",
+]
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.SessionAuthentication",
+        "rest_framework.authentication.TokenAuthentication",
+    ],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticatedOrReadOnly",
+    ],
+    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 20,
+    "DEFAULT_FILTER_BACKENDS": [
+        "django_filters.rest_framework.DjangoFilterBackend",
+        "rest_framework.filters.SearchFilter",
+        "rest_framework.filters.OrderingFilter",
+    ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {"anon": "60/hour", "user": "1000/day"},
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+}
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "CampusHub API",
+    "DESCRIPTION": "Course catalogue and enrolment for CampusHub.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_REQUEST": True,
+}
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Write the serializers</p>
+      <p>Create the file and paste both parts from the lecture above — <code>CourseSerializer</code>, <code>EnrollmentSerializer</code> and <code>EnrollmentCreateSerializer</code> in one module.</p>
+      <div class="code" data-file="api/serializers.py" data-lang="python">
+<pre><code class="language-python">from rest_framework import serializers
+
+from catalog.models import Course, Enrollment
+from catalog.services import EnrollmentError, enroll_student
+
+
+class CourseSerializer(serializers.ModelSerializer):
+    department = serializers.StringRelatedField(read_only=True)
+    term = serializers.SlugRelatedField(slug_field="code", read_only=True)
+    lecturer = serializers.StringRelatedField(read_only=True)
+    seats_remaining = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Course
+        fields = [
+            "id",
+            "code",
+            "title",
+            "slug",
+            "description",
+            "credits",
+            "capacity",
+            "seats_remaining",
+            "is_published",
+            "department",
+            "term",
+            "lecturer",
+        ]
+        read_only_fields = ["slug"]
+
+    def validate_capacity(self, value: int) -&gt; int:
+        course = self.instance
+        if course is not None:
+            enrolled = course.enrollments.filter(
+                status=Enrollment.Status.ENROLLED
+            ).count()
+            if value &lt; enrolled:
+                raise serializers.ValidationError(
+                    "Capacity cannot drop below the number of enrolled students."
+                )
+        return value
+
+
+class EnrollmentSerializer(serializers.ModelSerializer):
+    student = serializers.StringRelatedField(read_only=True)
+    course = serializers.SlugRelatedField(slug_field="slug", read_only=True)
+
+    class Meta:
+        model = Enrollment
+        fields = ["id", "student", "course", "status", "enrolled_at"]
+        read_only_fields = ["status", "enrolled_at"]
+
+
+class EnrollmentCreateSerializer(serializers.Serializer):
+    course = serializers.SlugRelatedField(
+        queryset=Course.objects.all(), slug_field="slug"
+    )
+
+    def validate_course(self, course: Course) -&gt; Course:
+        if not course.is_published:
+            raise serializers.ValidationError("This course is not open for enrolment.")
+        return course
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        try:
+            return enroll_student(
+                student=request.user, course=validated_data["course"]
+            )
+        except EnrollmentError as exc:
+            raise serializers.ValidationError({"course": str(exc)}) from exc
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Write the permission class</p>
+      <p>This is the only file a security reviewer will read twice, so keep it short and obvious.</p>
+      <div class="code" data-file="api/permissions.py" data-lang="python">
+<pre><code class="language-python">from rest_framework.permissions import SAFE_METHODS, BasePermission
+
+
+class IsLecturerOrReadOnly(BasePermission):
+    message = "Only lecturers can modify the catalogue."
+
+    def has_permission(self, request, view) -&gt; bool:
+        if request.method in SAFE_METHODS:
+            return True
+        user = request.user
+        return bool(user and user.is_authenticated and user.is_lecturer)
+
+    def has_object_permission(self, request, view, obj) -&gt; bool:
+        if request.method in SAFE_METHODS:
+            return True
+        return obj.lecturer_id == request.user.id or request.user.is_superuser
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Write the viewsets</p>
+      <p>Both collections are scoped in <code>get_queryset</code>. The enrolment action delegates to the service layer; it does not re-implement capacity.</p>
+      <div class="code" data-file="api/views.py" data-lang="python">
+<pre><code class="language-python">import django_filters
+from django_filters import rest_framework as filters
+from rest_framework import filters as drf_filters
+from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from catalog.models import Course, Enrollment
+
+from .permissions import IsLecturerOrReadOnly
+from .serializers import (
+    CourseSerializer,
+    EnrollmentCreateSerializer,
+    EnrollmentSerializer,
+)
+
+
+class CourseFilter(filters.FilterSet):
+    term = django_filters.CharFilter(field_name="term__code", lookup_expr="iexact")
+    department = django_filters.CharFilter(
+        field_name="department__code", lookup_expr="iexact"
+    )
+    min_credits = django_filters.NumberFilter(field_name="credits", lookup_expr="gte")
+
+    class Meta:
+        model = Course
+        fields = ["term", "department", "min_credits"]
+
+
+class CourseViewSet(viewsets.ModelViewSet):
+    serializer_class = CourseSerializer
+    permission_classes = [IsLecturerOrReadOnly]
+    lookup_field = "slug"
+    filterset_class = CourseFilter
+    filter_backends = [
+        filters.DjangoFilterBackend,
+        drf_filters.SearchFilter,
+        drf_filters.OrderingFilter,
+    ]
+    search_fields = ["code", "title", "description"]
+    ordering_fields = ["code", "title", "credits", "created_at"]
+    ordering = ["code"]
+
+    def get_queryset(self):
+        queryset = Course.objects.select_related("term", "department", "lecturer")
+        user = self.request.user
+        if user.is_authenticated and user.is_lecturer:
+            return queryset
+        return queryset.filter(is_published=True)
+
+    def perform_create(self, serializer):
+        serializer.save(lecturer=self.request.user)
+
+
+class EnrollmentViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    serializer_class = EnrollmentSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return (
+            Enrollment.objects.filter(student=self.request.user)
+            .select_related("course", "course__term", "course__department")
+            .order_by("-enrolled_at")
+        )
+
+    @action(detail=False, methods=["post"], url_path="enroll")
+    def enroll(self, request):
+        serializer = EnrollmentCreateSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        enrollment = serializer.save()
+        return Response(
+            EnrollmentSerializer(enrollment).data,
+            status=status.HTTP_201_CREATED,
+        )
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">6</span> Wire the routes and the schema</p>
+      <p>The router generates the resource URLs; the project URLconf owns the version prefix and the documentation.</p>
+      <div class="code" data-file="api/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+
+from . import views
+
+router = DefaultRouter()
+router.register("courses", views.CourseViewSet, basename="course")
+router.register("enrollments", views.EnrollmentViewSet, basename="enrollment")
+
+urlpatterns = [path("", include(router.urls))]
+</code></pre>
+      </div>
+      <div class="code" data-file="config/urls.py (additions)" data-lang="python">
+<pre><code class="language-python">from django.urls import include, path
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+
+urlpatterns = [
+    # … the existing admin, catalog and accounts routes …
+    path("api/v1/", include("api.urls")),
+    path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
+    path(
+        "api/docs/",
+        SpectacularSwaggerView.as_view(url_name="schema"),
+        name="swagger-ui",
+    ),
+]
+</code></pre>
+      </div>
+      <p>Run <code>python manage.py migrate</code> — <code>rest_framework.authtoken</code> adds its table — then start the server and open <code>http://127.0.0.1:8000/api/docs/</code>.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">7</span> Create a token and exercise the API</p>
+      <p><code>drf_create_token</code> is a management command shipped with DRF. It prints the key once; treat it like a password.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py drf_create_token alice
+# Generated token 5f2c… for user alice
+
+curl -s "http://127.0.0.1:8000/api/v1/courses/?department=CS&amp;ordering=-credits" | python -m json.tool
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/api/v1/courses/ \
+  -H "Content-Type: application/json" -d '{"title": "Anonymous attempt"}'
+
+curl -s -X POST http://127.0.0.1:8000/api/v1/enrollments/enroll/ \
+  -H "Authorization: Token 5f2c…" \
+  -H "Content-Type: application/json" \
+  -d '{"course": "cs101-fall-2026"}'
+</code></pre>
+      </div>
+      <p>Expected: the filtered list returns only published courses with a <code>count</code>, <code>next</code>, <code>previous</code> and <code>results</code>; the anonymous POST returns <code>403</code>; the enrolment returns <code>201</code> with <code>"status": "enrolled"</code>. A second identical enrolment returns <code>400</code> with an error keyed on <code>course</code>.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">8</span> Add the contract tests and commit</p>
+      <p>Copy <code>tests/test_api.py</code> from the lecture. Then verify the schema is valid — the same command belongs in CI, next to <code>makemigrations --check</code> from Chapter 10.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pytest tests/test_api.py -q
+python manage.py spectacular --file schema.yml --validate --fail-on-warn
+
+git add -A
+git commit -m "ch14: versioned JSON API with token auth, permissions and OpenAPI schema"
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v1.4:</strong> anonymous clients can read published courses; lecturers can create and edit their own; students can list only their own enrolments and create one through the service layer; every endpoint is documented at <code>/api/docs/</code>; the six contract tests pass; the schema validates.</p>
+
+  <div class="callout callout--warn">
+    <p class="callout__title">Do not ship default permissions</p>
+    <p><code>DEFAULT_PERMISSION_CLASSES</code> is a default, not a guarantee. A function-based DRF view that sets <code>permission_classes = []</code>, or a viewset that overrides it, escapes the default silently. Before Chapter 17, add the API routes to your security review checklist from <a href="#/c/12-security">Chapter 12</a> and assert anonymously in a test that each write endpoint returns 401 or 403.</p>
+  </div>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.django-rest-framework.org/tutorial/quickstart/">DRF — Quickstart</a> — the smallest possible serializer and viewset, useful for checking your mental model.</li>
+    <li><a href="https://www.django-rest-framework.org/api-guide/permissions/">DRF — Permissions</a> — read the section on object-level permissions twice; it states plainly that list views do not apply them.</li>
+    <li><a href="https://www.django-rest-framework.org/api-guide/authentication/">DRF — Authentication</a> — the exact rules for when a 401 becomes a 403.</li>
+    <li><a href="https://drf-spectacular.readthedocs.io/en/latest/">drf-spectacular documentation</a> — <code>@extend_schema</code> and the validation flags used in the build.</li>
+    <li><a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110 — HTTP Semantics</a> — the authoritative definition of methods, status codes and idempotency.</li>
+    <li><a href="https://django-filter.readthedocs.io/en/stable/guide/usage.html">django-filter — usage guide</a> — <code>FilterSet</code> declarations and custom filter methods.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="14-rest-apis-with-drf">Mark chapter complete</button>
+</footer>

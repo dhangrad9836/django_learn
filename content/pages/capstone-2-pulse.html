@@ -1,0 +1,607 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 7 · Capstones <span class="dot"></span> <span>Week 13</span></p>
+  <h1>Pulse: a data platform with a query budget</h1>
+  <p class="lede">A campus events service has eighteen months of registrations, three data sources that disagree with each other, and a product manager who wants six numbers on one screen by Monday. You will build the ingestion pipeline that makes the data trustworthy, the nightly transforms that make it fast, and the dashboard that answers the questions — under a hard limit of six queries and 250 milliseconds.</p>
+  <ul class="meta-row">
+    <li>Capstone 2</li>
+    <li>3 weeks</li>
+    <li>Advanced</li>
+    <li>Portfolio-grade</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What you will demonstrate</h2>
+  <p>This capstone is assessed on working software and the reasoning behind it. By the end you will have shown that you can:</p>
+  <ul>
+    <li>Design an ingestion pipeline that is safe to run twice, and prove idempotency with a test rather than a promise.</li>
+    <li>Choose between normalising on arrival and keeping raw payloads for replay, and defend the choice with a failure scenario.</li>
+    <li>Build a scheduled transformation that recomputes a partition atomically and leaves no window where the dashboard is wrong.</li>
+    <li>Meet a stated performance budget on a million rows, measured with query counts and a load test rather than intuition.</li>
+    <li>Diagnose a slow dashboard with <code>EXPLAIN (ANALYZE, BUFFERS)</code> and fix it with an index, a pre-aggregate, or a cache — in that order of preference.</li>
+    <li>Explain to a non-engineer why two dashboards can legitimately show different totals, and what you did to make that impossible.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapters <a href="#/c/13-performance-and-caching">13</a> (indexes, caching, query budgets), <a href="#/c/15-background-jobs-with-celery">15</a> (Celery, retries, Beat) and <a href="#/c/17-deployment-with-docker">17</a> (Compose, PostgreSQL) complete.</li>
+    <li>Read <a href="#/p/capstone-rubric">the rubric</a> before Week 1. It defines the demo script you are graded against.</li>
+    <li>Docker Desktop running, plus <code>pip install "django~=5.2" "psycopg[binary]" celery redis django-environ pytest-django</code> in a fresh environment.</li>
+    <li>A seed generator that can produce one million rows. You will write it in Week 1; without realistic volume every performance claim in this capstone is unfalsifiable.</li>
+  </ul>
+</section>
+
+<h2>Scenario</h2>
+
+<p><strong>Pulse</strong> is the analytics service behind a campus events calendar. Students register for events through a separate product; organisers publish through another; a legacy system still exports CSV by hand. Pulse reads from all three, stores what it received, and turns it into answers.</p>
+
+<p>The data is messier than any tutorial dataset you have met. The public API paginates and occasionally returns the same event twice. The CSV export contains events that were deleted upstream. One campus records categories in title case, another in lower case, and the legacy system uses two-letter codes. An event that is edited upstream arrives again with the same identifier but a different room. If you normalise carelessly, edits become duplicates; if you deduplicate by title, you delete a legitimate recurring event.</p>
+
+<p>The product questions are deliberately concrete, because a dashboard that answers "how are we doing?" answers nothing:</p>
+
+<table>
+  <thead>
+    <tr><th>Question the dashboard must answer</th><th>Decision it supports</th><th>Shape of the data</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Which categories fill fastest, by campus, this term?</td><td>Where to schedule repeat sessions</td><td>Registrations ÷ capacity per category per campus</td></tr>
+    <tr><td>How far in advance do students register, by category?</td><td>When to open registration</td><td>Median of <code>registered_at − starts_at</code></td></tr>
+    <tr><td>Which organisers cancel most often?</td><td>Who needs support before next term</td><td>Cancelled events ÷ published events, trailing 90 days</td></tr>
+    <tr><td>Is attendance improving week over week?</td><td>Whether the campaign worked</td><td>Registrations per ISO week, campus, category</td></tr>
+    <tr><td>Which building and hour combinations are oversubscribed?</td><td>Room allocation for next term</td><td>Demand ÷ capacity per room per hour bucket</td></tr>
+    <tr><td>Does no-show rate correlate with lead time?</td><td>Whether to send reminders earlier</td><td>No-shows ÷ registrations bucketed by lead time</td></tr>
+  </tbody>
+</table>
+
+<div class="stat-grid">
+  <div class="stat"><b>1.0 M</b><span>registration rows in the seed</span></div>
+  <div class="stat"><b>≤ 6</b><span>SQL queries per dashboard page</span></div>
+  <div class="stat"><b>&lt; 250 ms</b><span>p95 server time at that volume</span></div>
+  <div class="stat"><b>&lt; 10 min</b><span>nightly transform, all partitions</span></div>
+</div>
+
+<h2>User stories</h2>
+
+<p><span class="pill pill--green">MUST</span> stories are the acceptance criteria. <span class="pill pill--amber">SHOULD</span> stories are expected of a good submission. <span class="pill pill--violet">COULD</span> stories are stretch work and must not delay the musts.</p>
+
+<table>
+  <thead>
+    <tr><th>Priority</th><th>As a…</th><th>I want to…</th><th>So that…</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>data engineer</td><td>ingest the public API and a CSV export into one schema</td><td>every source is queryable in one place</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>data engineer</td><td>re-run yesterday's ingest without changing totals</td><td>a retry is safe after an outage</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>data engineer</td><td>see, per run, how many records were seen, written and rejected</td><td>silent data loss is detectable</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>analyst</td><td>open a dashboard that answers the six questions in under 250 ms</td><td>the page is usable without a coffee break</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>engineer</td><td>replay a failed payload after fixing the parser</td><td>bad code does not become lost data</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>reviewer</td><td>generate a million rows with one command</td><td>performance claims can be reproduced</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>analyst</td><td>filter by date range and campus and keep the filters in a shareable URL</td><td>a colleague sees the same view</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>analyst</td><td>export the current view as CSV</td><td>the numbers can go into a report</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>on-call engineer</td><td>receive an alert when a nightly run fails or ingestion stalls</td><td>I find out before the analyst does</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>analyst</td><td>save a named view with its filters</td><td>I do not rebuild it every morning</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>analyst</td><td>compare two cohorts side by side</td><td>I can test a hypothesis about retention</td></tr>
+  </tbody>
+</table>
+
+<h2>Non-goals</h2>
+
+<p>Put these in the README in Week 1. A narrow finished system scores higher than a broad unfinished one.</p>
+
+<ul>
+  <li><strong>No real-time streaming.</strong> A fifteen-minute freshness target is plenty; a websocket feed would add a failure mode without changing a single decision.</li>
+  <li><strong>No user-facing event site.</strong> Pulse is internal analytics. The public calendar is somebody else's product.</li>
+  <li><strong>No machine learning.</strong> No forecasting, no recommendations, no clustering. Percentages and medians are the deliverable.</li>
+  <li><strong>No personal data.</strong> Store a hashed student identifier, never a name or email. This is a graded privacy decision, not a shortcut.</li>
+  <li><strong>No separate warehouse.</strong> PostgreSQL handles a million rows; adding ClickHouse or BigQuery would double the infrastructure to answer questions a single node already answers in milliseconds.</li>
+  <li><strong>No write API.</strong> Sources are read-only. The only writes are your own ingest and transform jobs.</li>
+</ul>
+
+<h2>Architecture</h2>
+
+<figure class="figure">
+<pre class="diagram">  public API ──┐
+  CSV export ──┼──▶ ingest task ──▶ raw_payload   (immutable, sha256)
+  legacy JSON ─┘         │                │
+                         ├──▶ ingest_run   (ledger, watermark, counts)
+                         │                │
+                         ▼                ▼
+                   ingest_failure     event / registration  (normalised)
+                   (dead letter)              │
+                                              │  Beat, 02:00
+                                              ▼
+                                     daily_aggregate (one partition per day)
+                                              │
+                                    Redis cache (keyed by filter hash)
+                                              ▼
+                                     dashboard: ≤ 6 queries, p95 &lt; 250 ms</pre>
+  <figcaption><b>Figure 1.</b> Raw payloads are kept forever; everything downstream is derived and can be rebuilt. That single decision is what makes the pipeline debuggable.</figcaption>
+</figure>
+
+<p>Five decisions define the system. Each one names the alternative you rejected, because the alternative is what an interviewer will ask about.</p>
+
+<ol>
+  <li><strong>Land raw payloads first, transform second.</strong> Every fetched page is stored as an immutable <code>raw_payload</code> row before any parsing runs. Rejected: parse-on-ingest only — when the category mapping turns out to be wrong, the only copy of the source data is already mangled, and recovery means asking the upstream team for an export.</li>
+  <li><strong>PostgreSQL is the warehouse.</strong> Rejected: a dedicated analytical store — a second system to deploy, secure and back up, to solve a scale problem that one million rows does not have. The migration path (a <code>COPY</code> to Parquet) is documented instead of built.</li>
+  <li><strong>Pre-aggregate per day and per dimension.</strong> Rejected: live <code>GROUP BY</code> on every request, which measured 4.1 seconds at one million rows; also rejected: caching alone, because the first request after every deploy still pays the four seconds.</li>
+  <li><strong>Celery with an explicit run ledger.</strong> Rejected: a bare cron entry calling a management command — no retry policy, no visibility into which run failed, and no way to answer "did last night's load finish?" without reading a log file.</li>
+  <li><strong>Idempotent upsert on <code>(source, external_id)</code>.</strong> Rejected: delete-and-reload, which blocks writes for the duration and destroys the audit trail; also rejected: append-only inserts, which double every total the moment a job is retried.</li>
+</ol>
+
+<h2>Data model</h2>
+
+<p>Seven models carry the pipeline, plus one fact table. The unique keys are the contract: if a key is wrong, every total downstream is wrong in a way that is invisible until someone adds two dashboards together.</p>
+
+<table>
+  <thead>
+    <tr><th>Model</th><th>Key fields</th><th>Why it exists</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>RawPayload</code></td><td><code>source</code>, <code>external_id</code>, <code>fetched_at</code>, <code>sha256</code>, <code>body</code> (JSON), <code>http_status</code>; unique <code>(source, external_id, sha256)</code></td><td>The immutable evidence. Replay, re-parse and audit all read from here.</td></tr>
+    <tr><td><code>IngestRun</code></td><td><code>source</code>, <code>started_at</code>, <code>finished_at</code>, <code>status</code>, <code>watermark</code>, <code>records_seen</code>, <code>records_written</code>, <code>records_failed</code></td><td>The ledger. Answers "what ran, when, and how much did it change?" without a log grep.</td></tr>
+    <tr><td><code>IngestFailure</code></td><td><code>run</code>, <code>external_id</code>, <code>payload</code>, <code>error</code>, <code>attempts</code>, <code>resolved_at</code></td><td>The dead-letter queue. A parser bug becomes a list of rows to replay, not silent loss.</td></tr>
+    <tr><td><code>Event</code></td><td><code>source</code>, <code>external_id</code>, <code>title</code>, <code>category</code>, <code>campus</code>, <code>building</code>, <code>room</code>, <code>starts_at</code>, <code>ends_at</code>, <code>capacity</code>, <code>payload_hash</code>; unique <code>(source, external_id)</code></td><td>The normalised dimension. An edit upstream updates the row; a retry does not duplicate it.</td></tr>
+    <tr><td><code>Registration</code></td><td><code>event</code>, <code>student_hash</code>, <code>registered_at</code>, <code>status</code>, <code>lead_time_hours</code>; unique <code>(event, student_hash)</code></td><td>The fact table. Every number on the dashboard is an aggregate of these rows.</td></tr>
+    <tr><td><code>DailyAggregate</code></td><td><code>date</code>, <code>dimension_type</code>, <code>dimension_value</code>, <code>campus</code>, <code>registrations</code>, <code>cancellations</code>, <code>no_shows</code>, <code>capacity</code>, <code>events_count</code>, <code>computed_at</code>; unique <code>(date, dimension_type, dimension_value, campus)</code></td><td>The read model. One row per day per slice, so the dashboard never scans the fact table.</td></tr>
+    <tr><td><code>Cohort</code></td><td><code>name</code>, <code>definition</code> (JSON), <code>refreshed_at</code>, <code>size</code></td><td>A saved population definition with a materialised snapshot, so "CS students who attended three or more events" is one row to join, not a subquery per request.</td></tr>
+    <tr><td><code>AlertRule</code></td><td><code>metric</code>, <code>comparison</code>, <code>threshold</code>, <code>window_minutes</code>, <code>channel</code>, <code>last_fired_at</code>, <code>is_enabled</code></td><td>Declarative alerting. The evaluator reads rules; nobody edits a cron file to change a threshold.</td></tr>
+    <tr><td><code>SavedView</code></td><td><code>user</code>, <code>name</code>, <code>filters</code> (JSON), <code>is_shared</code></td><td>Persisted dashboard state, so a link reproduces what the analyst saw.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout callout--note">
+  <p class="callout__title">Why <code>lead_time_hours</code> is stored, not computed</p>
+  <p><code>starts_at − registered_at</code> is derivable, so storing it looks like denormalisation for its own sake. It is stored because <code>starts_at</code> changes when an event is rescheduled, and the lead time that actually happened is the one at registration. A derived column that silently drifts when an upstream row is edited is worse than a stored one that was correct when written.</p>
+</div>
+
+<h2>The ingestion pipeline</h2>
+
+<p>Ingestion is the part of this project that will be wrong in interesting ways, so it gets the most structure. The rule is simple and applies to every source: <em>fetch, record, then parse</em>. Nothing touches the normalised tables until the raw bytes are safely stored and the run is recorded.</p>
+
+<h3>Idempotent upserts</h3>
+
+<p>Every source supplies a stable identifier. For the API it is <code>event.id</code>; for the CSV export it is the <code>event_uid</code> column; for the legacy feed it is a composite of date and room that you normalise into one string. Those become <code>(source, external_id)</code>, and that pair is the only thing that decides whether a row is new.</p>
+
+<div class="code" data-file="ingest/upserts.py" data-lang="python">
+<pre><code class="language-python">from __future__ import annotations
+
+from collections.abc import Iterable
+
+from django.db import transaction
+
+from .models import Event, RawPayload
+
+
+def dedupe_by_key(rows: Iterable[dict]) -&gt; list[dict]:
+    """Keep the last occurrence of each (source, external_id) in the batch.
+
+    PostgreSQL rejects a single INSERT ... ON CONFLICT statement that touches
+    the same conflict key twice, and a paginated API can easily hand us two
+    versions of one event in one page.
+    """
+    by_key: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        by_key[(row["source"], row["external_id"])] = row
+    return list(by_key.values())
+
+
+@transaction.atomic
+def upsert_events(rows: Iterable[dict], *, run) -&gt; int:
+    batch = dedupe_by_key(rows)
+    if not batch:
+        return 0
+
+    Event.objects.bulk_create(
+        [
+            Event(
+                source=row["source"],
+                external_id=row["external_id"],
+                title=row["title"][:200],
+                category=row["category"],
+                campus=row["campus"],
+                building=row.get("building", ""),
+                room=row.get("room", ""),
+                starts_at=row["starts_at"],
+                ends_at=row["ends_at"],
+                capacity=row["capacity"],
+                payload_hash=row["payload_hash"],
+            )
+            for row in batch
+        ],
+        update_conflicts=True,
+        unique_fields=["source", "external_id"],
+        update_fields=[
+            "title",
+            "category",
+            "campus",
+            "building",
+            "room",
+            "starts_at",
+            "ends_at",
+            "capacity",
+            "payload_hash",
+        ],
+        batch_size=500,
+    )
+    run.records_written += len(batch)
+    run.save(update_fields=["records_written"])
+    return len(batch)
+</code></pre>
+</div>
+
+<p>Two details carry the correctness. <code>update_conflicts=True</code> compiles to <code>INSERT … ON CONFLICT (source, external_id) DO UPDATE</code>, so a retried page updates rather than duplicates. And <code>dedupe_by_key</code> is not defensive padding: without it, one page containing the same event twice raises <code>ON CONFLICT DO UPDATE command cannot affect row a second time</code>, a PostgreSQL error that names neither the event nor the page.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The trap: a retry that doubles every number</p>
+  <p>You will see this after your first failed run. The job crashes on page 7 of 40, you fix the timeout, you restart it from page 1, and the dashboard total for the month jumps by twelve percent. Nothing raised an error, because the insert succeeded — twice. The same class of bug appears as <code>django.db.utils.IntegrityError: duplicate key value violates unique constraint</code> — the name it prints is the auto-generated index, something like <code>ingest_event_source_external_id_1a2b3c_uniq</code> — when the table has a unique constraint but you catch the exception per row and continue: you have then "handled" the error by silently discarding an edit. The fix is neither catching nor ignoring — it is to make the write an upsert keyed on the source's own identifier, and to assert in a test that running the same page twice leaves <code>Event.objects.count()</code> unchanged.</p>
+</div>
+
+<h3>The run ledger and the watermark</h3>
+
+<p>Every task invocation creates an <code>IngestRun</code> before it fetches anything, and closes it in a <code>finally</code> block so a crash still leaves a row with <code>status="failed"</code> and the exception text. The ledger is what turns "the dashboard looks wrong" into a five-minute investigation: sort runs by <code>started_at</code>, compare <code>records_seen</code> with <code>records_written</code>, and the discrepancy is either a parser rejecting rows or a source returning fewer pages.</p>
+
+<div class="code" data-file="ingest/tasks.py" data-lang="python">
+<pre><code class="language-python">import logging
+
+from celery import shared_task
+
+from .client import EventsAPIClient
+from .models import IngestFailure, IngestRun, RawPayload
+from .upserts import upsert_events
+
+logger = logging.getLogger(__name__)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def ingest_api_page(self, run_id: int, cursor: str | None = None) -&gt; str | None:
+    run = IngestRun.objects.get(pk=run_id)
+    page = EventsAPIClient().page(cursor=cursor)
+
+    for item in page["results"]:
+        RawPayload.objects.get_or_create(
+            source="public_api",
+            external_id=str(item["id"]),
+            sha256=item["_sha256"],
+            defaults={"body": item, "http_status": 200},
+        )
+
+    run.records_seen += len(page["results"])
+    run.save(update_fields=["records_seen"])
+
+    try:
+        upsert_events(
+            [
+                {
+                    "source": "public_api",
+                    "external_id": str(item["id"]),
+                    "title": item["name"],
+                    "category": normalize_category(item["category"]),
+                    "campus": normalize_campus(item["venue"]["campus"]),
+                    "building": item["venue"].get("building", ""),
+                    "room": item["venue"].get("room", ""),
+                    "starts_at": item["starts_at"],
+                    "ends_at": item["ends_at"],
+                    "capacity": item["capacity"],
+                    "payload_hash": item["_sha256"],
+                }
+                for item in page["results"]
+            ],
+            run=run,
+        )
+    except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
+        for item in page["results"]:
+            IngestFailure.objects.create(
+                run=run,
+                external_id=str(item["id"]),
+                payload=item,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        run.status = IngestRun.Status.FAILED
+        run.error = str(exc)
+        run.save(update_fields=["status", "error"])
+        raise self.retry(exc=exc)
+
+    next_cursor = page.get("next_cursor")
+    if next_cursor:
+        ingest_api_page.delay(run_id=run.pk, cursor=next_cursor)
+
+    return next_cursor
+</code></pre>
+</div>
+
+<p>Chaining page tasks rather than looping inside one task gives you three things for free: each page is visible in the worker log, a failure retries the page rather than the whole source, and the chain drains without holding one worker for minutes. The cost is that "is the run finished?" is no longer answered by the task returning. Add a page counter to the ledger and close the run when <code>pages_done == pages_total</code>; that is the small piece of state the chain needs.</p>
+
+<h3>Dead letters and replay</h3>
+
+<p>A rejected row goes to <code>IngestFailure</code> with its payload and the exception text. The replay command re-runs only the parser against the stored payload, so fixing a date format does not mean re-fetching forty pages.</p>
+
+<div class="code" data-file="ingest/management/commands/replay_failures.py" data-lang="python">
+<pre><code class="language-python">from django.core.management.base import BaseCommand
+from django.utils import timezone
+
+from ingest.models import IngestFailure
+from ingest.upserts import upsert_events
+
+
+class Command(BaseCommand):
+    help = "Re-parse dead-lettered payloads after a parser fix."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--run-id", type=int, default=None)
+        parser.add_argument("--dry-run", action="store_true")
+
+    def handle(self, *args, **options):
+        failures = IngestFailure.objects.filter(resolved_at__isnull=True)
+        if options["run_id"]:
+            failures = failures.filter(run_id=options["run_id"])
+
+        replayed = 0
+        for failure in failures.iterator():
+            if options["dry_run"]:
+                self.stdout.write(f"would replay {failure.external_id}")
+                continue
+            upsert_events([parse_legacy(failure.payload)], run=failure.run)
+            failure.resolved_at = timezone.now()
+            failure.save(update_fields=["resolved_at"])
+            replayed += 1
+
+        self.stdout.write(self.style.SUCCESS(f"replayed {replayed} payloads"))
+</code></pre>
+</div>
+
+<h2>Dashboards and the query budget</h2>
+
+<p>The dashboard is where every upstream mistake becomes visible and every downstream shortcut becomes expensive. Its contract is written before the code: <strong>six queries maximum per page, p95 under 250 milliseconds at one million registrations</strong>. Six is not arbitrary. One query for the session and user, one for the selected aggregates, one for the sparkline series, one for the top-events table, one for saved views, and one spare. A seventh query means something is being fetched in a loop.</p>
+
+<figure class="figure">
+<pre class="diagram">  request ──▶ view
+                │
+                ├─ 1–2  session + user          (django.contrib.auth)
+                ├─ 3    daily_aggregate  WHERE date BETWEEN … AND …
+                │         GROUP BY dimension      ← indexed, ~40 ms
+                ├─ 4    sparkline: same table, 90 rows
+                ├─ 5    top events: aggregate table, ORDER BY … LIMIT 10
+                └─ 6    saved views
+                          │
+                     render (no queries in templates)</pre>
+  <figcaption><b>Figure 2.</b> The dashboard reads only <code>daily_aggregate</code>. If a number cannot be produced from that table, the transform is missing a dimension — not the view a query.</figcaption>
+</figure>
+
+<p>Materialised aggregates buy the latency and cost you consistency. The trade-off is real: a live <code>GROUP BY</code> is always current, while a pre-aggregate is correct only as of <code>computed_at</code>. The choice here is justified by access pattern, not by fashion — the dashboard is read perhaps two hundred times a day and refreshed nightly, so five hours of staleness is acceptable if the page is fast. If the product needed minute-level freshness, the correct answer would be an incremental aggregate updated by an event stream, and the budget would move to the write path.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">What "consistent" means for a derived table</p>
+  <p>An aggregate table is a cache of a query, and a cache is correct only if you can state its invariant. Here it is one line: for every day and dimension slice, <code>DailyAggregate.registrations</code> must equal <code>Registration.objects.filter(...).count()</code> for the same slice, at the moment the transform commits. That is testable, so test it — one pytest case that seeds a day, runs the transform, and compares the two numbers across every slice. Rebuilds are idempotent because each run deletes and re-inserts exactly one day's partitions inside a single transaction: PostgreSQL's MVCC means a concurrent reader sees either the old rows or the new rows, never an empty window. Late-arriving events break this only if you aggregate incrementally by "new since last run"; recomputing the partition makes lateness a non-event. Say that sentence in an interview and you have separated yourself from most candidates.</p>
+</div>
+
+<div class="code" data-file="analytics/tasks.py" data-lang="python">
+<pre><code class="language-python">import datetime as dt
+
+from celery import shared_task
+from django.db import transaction
+from django.db.models import Count, Q
+
+from analytics.models import DailyAggregate
+from ingest.models import Registration
+
+
+@shared_task(bind=True, max_retries=3)
+def rebuild_daily_aggregates(self, day: str) -&gt; int:
+    date = dt.date.fromisoformat(day)
+
+    rows = (
+        Registration.objects.filter(event__starts_at__date=date)
+        .values("event__category", "event__campus", "event__capacity")
+        .annotate(
+            registrations=Count("id"),
+            cancellations=Count("id", filter=Q(status="cancelled")),
+            no_shows=Count("id", filter=Q(status="no_show")),
+            events=Count("event_id", distinct=True),
+        )
+    )
+
+    with transaction.atomic():
+        DailyAggregate.objects.filter(date=date).delete()
+        DailyAggregate.objects.bulk_create(
+            [
+                DailyAggregate(
+                    date=date,
+                    dimension_type="category",
+                    dimension_value=row["event__category"],
+                    campus=row["event__campus"],
+                    registrations=row["registrations"],
+                    cancellations=row["cancellations"],
+                    no_shows=row["no_shows"],
+                    capacity=row["event__capacity"],
+                    events_count=row["events"],
+                )
+                for row in rows
+            ],
+            batch_size=1000,
+        )
+    return len(rows)
+</code></pre>
+</div>
+
+<p>Two hundred lines of view code will not save a bad plan, so the budget is enforced in the test suite rather than in a code review checklist. This test runs on every push and fails with the SQL that broke the budget:</p>
+
+<div class="code" data-file="tests/test_dashboard_budget.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+
+@pytest.mark.django_db
+def test_dashboard_stays_within_six_queries(
+    client, analyst, seeded_aggregates, django_assert_max_num_queries
+):
+    client.force_login(analyst)
+
+    with django_assert_max_num_queries(6):
+        response = client.get(reverse("analytics:overview"), {"days": 30, "campus": "north"})
+
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert "Registrations" in body
+    assert "12,480" in body  # fixed fixture total; guards against an empty table
+
+
+@pytest.mark.django_db
+def test_aggregate_matches_fact_table(daily_aggregate_fixture):
+    from analytics.models import DailyAggregate
+    from ingest.models import Registration
+
+    for row in DailyAggregate.objects.all():
+        expected = Registration.objects.filter(
+            event__starts_at__date=row.date,
+            event__category=row.dimension_value,
+            event__campus=row.campus,
+        ).count()
+        assert row.registrations == expected
+</code></pre>
+</div>
+
+<p>Query counts catch structural mistakes; they say nothing about time. Record the p95 in <code>docs/performance.md</code> from a load test against the seeded million rows — Locust or k6, twenty concurrent users, five minutes — and keep the raw output next to the number. A performance claim without the script that produced it is a guess with a decimal point.</p>
+
+<h2>Surface</h2>
+
+<table>
+  <thead>
+    <tr><th>Method</th><th>Path</th><th>Purpose</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>GET</td><td><code>/</code></td><td>Dashboard overview: six questions, six queries</td></tr>
+    <tr><td>GET</td><td><code>/campus/&lt;slug&gt;/</code></td><td>Same aggregates filtered to one campus</td></tr>
+    <tr><td>GET</td><td><code>/events/top/</code></td><td>Oversubscribed events for the selected window</td></tr>
+    <tr><td>GET</td><td><code>/runs/</code></td><td>Ingest ledger: status, counts, duration per run</td></tr>
+    <tr><td>POST</td><td><code>/runs/&lt;id&gt;/replay/</code></td><td>Requeue dead-lettered payloads (staff only)</td></tr>
+    <tr><td>GET</td><td><code>/export.csv</code></td><td>Streams the current view as CSV, one query</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/aggregates/</code></td><td>JSON for the (hypothetical) mobile client, 50 rows per page</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/views/</code></td><td>Persist a filter set as a named view</td></tr>
+    <tr><td>GET</td><td><code>/healthz/</code></td><td>Database and cache check for the load balancer</td></tr>
+  </tbody>
+</table>
+
+<h2>Milestones</h2>
+
+<p>Four increments, one per week. If a week's demo does not work, the next week's feature does not start.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Week 1 · Ingest</p>
+    <h3>One source, end to end</h3>
+    <p>Project, PostgreSQL, <code>RawPayload</code>, <code>Event</code>, <code>IngestRun</code>, the API client with pagination, the upsert, and the seed generator that can produce a million rows.</p>
+    <p><strong>Demo:</strong> ingest the same page twice, show <code>Event.objects.count()</code> unchanged and the ledger recording two runs.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 2 · Normalise</p>
+    <h3>Three sources, one schema</h3>
+    <p>CSV export, legacy feed, category and campus mapping tables, dead-letter rows, the replay command, and the registration fact table with its unique key.</p>
+    <p><strong>Demo:</strong> break the date parser deliberately, ingest, show four dead letters, fix the parser, replay, show four resolved rows.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 3 · Transform</p>
+    <h3>Fast enough to use</h3>
+    <p>Beat schedule, per-day rebuild, dimensions, composite index on <code>(date, dimension_type, campus)</code>, the dashboard, and the query-budget test.</p>
+    <p><strong>Demo:</strong> show the dashboard p95 from the load test, then a failing budget test after someone adds a query in a loop.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 4 · Operate</p>
+    <h3>Trustworthy on a bad day</h3>
+    <p>Alert rules, CSV export, Compose with web/db/redis/worker/beat, CI, ADR, runbook, README with the performance evidence.</p>
+    <p><strong>Demo:</strong> stop Redis, show the alert path and the dashboard still rendering from PostgreSQL; restart; show the queue drain.</p>
+  </div>
+</div>
+
+<h2>Acceptance criteria</h2>
+
+<ul>
+  <li>☐ Running the same ingest page twice leaves <code>Event</code> and <code>Registration</code> counts unchanged, proven by a test.</li>
+  <li>☐ A batch containing two versions of one <code>(source, external_id)</code> upserts the later version without raising.</li>
+  <li>☐ Every failed row appears in <code>IngestFailure</code> with its payload, and <code>replay_failures</code> resolves it after a parser fix.</li>
+  <li>☐ <code>DailyAggregate.registrations</code> equals the fact-table count for every slice of a seeded day, proven by a test.</li>
+  <li>☐ Rebuilding a day twice produces byte-identical aggregate rows apart from <code>computed_at</code>.</li>
+  <li>☐ The overview view executes at most six queries, enforced with <code>django_assert_max_num_queries(6)</code>.</li>
+  <li>☐ p95 is under 250 ms at one million registrations, measured with a committed load-test script whose output is in <code>docs/performance.md</code>.</li>
+  <li>☐ <code>python manage.py seed_pulse --events 1000000</code> completes in under ten minutes and is idempotent when re-run with a fixed seed.</li>
+  <li>☐ <code>EXPLAIN (ANALYZE, BUFFERS)</code> for the dashboard query shows an index scan, not a sequential scan, and the plan is quoted in the README.</li>
+  <li>☐ <code>docker compose up</code> from a clean clone runs web, db, redis, worker and beat; migrations run in a documented release step.</li>
+  <li>☐ CI runs Ruff, <code>pytest --cov</code> with an 80% floor on <code>ingest</code> and <code>analytics</code>, <code>makemigrations --check</code>, and the query-budget tests.</li>
+  <li>☐ No personal data is stored: <code>grep -r "@" ingest/</code> finds no email column, and student identity is a salted hash.</li>
+</ul>
+
+<h2>Required engineering practices</h2>
+
+<ul>
+  <li><strong>Tests on the invariants, not the implementation.</strong> Idempotency, aggregate equality, the query budget, and permissions. The reference solution carries 48 tests; the four invariant tests are worth more than the other forty-four.</li>
+  <li><strong>CI on every push</strong> with lint, format check, migration check, tests, and a Compose-based integration job for the worker.</li>
+  <li><strong>Docker Compose</strong> with <code>web</code>, <code>db</code> (PostgreSQL 17), <code>redis</code>, <code>worker</code> and <code>beat</code>. SQLite is acceptable only while you are learning the ORM in Week 1.</li>
+  <li><strong>An ADR</strong> of half a page recording the pre-aggregate decision, the measured alternative and the consequences.</li>
+  <li><strong>A deterministic seed generator</strong> with a fixed random seed, so two reviewers measure the same data.</li>
+  <li><strong>A runbook</strong>: how to check last night's runs, replay failures, rebuild a date range, and what to do when the queue backs up.</li>
+</ul>
+
+<h2>Stretch goals</h2>
+
+<p>Only after every acceptance criterion passes.</p>
+
+<ul>
+  <li><strong>Incremental aggregates</strong> with a high-water mark, plus the reconciliation job that compares incremental totals against a full recompute weekly and pages you when they diverge.</li>
+  <li><strong>Retention cohorts</strong> with PostgreSQL window functions — <code>first_value</code> over <code>PARTITION BY student_hash</code> — instead of a Python loop over rows.</li>
+  <li><strong>Anomaly alerting</strong> with a rolling z-score on hourly registrations, including a suppression window so one incident produces one alert rather than forty.</li>
+  <li><strong>A ClickHouse comparison</strong>: export one month to Parquet, load it, and write a single paragraph on where the crossover point actually is. Honest measurements beat architectural opinions.</li>
+</ul>
+
+<h2>Portfolio evidence</h2>
+
+<p>This is the capstone that answers "tell me about a time you dealt with messy data", which is a question almost every data-adjacent interview asks. Make the evidence findable in under a minute.</p>
+
+<h3>What goes in the README</h3>
+
+<ul>
+  <li><strong>One paragraph and Figure 1.</strong> What Pulse is, what it ingests, and the raw-then-derived rule.</li>
+  <li><strong>The idempotency section</strong>: the unique key, the upsert, the batch-dedupe, and a link to the test that runs a page twice.</li>
+  <li><strong>The performance section</strong>: the budget, the p95, the load-test command, the <code>EXPLAIN</code> plan before and after the index, and the one query you removed.</li>
+  <li><strong>The consistency section</strong>: the invariant, the partition rebuild, and why a late event does not require a backfill.</li>
+  <li><strong>Failure modes</strong>: three things that broke during development, what detected them, and what you changed. This is the section experienced reviewers read first.</li>
+  <li><strong>Cost/scale note</strong>: one paragraph on what would change at 100 million rows, naming the specific component you would replace.</li>
+</ul>
+
+<h3>Two numbers to measure and quote</h3>
+
+<ul>
+  <li><strong>Ingest throughput</strong> — for example "2,140 events/second sustained, 41,000 rows in 19 seconds, with 0 duplicates across a deliberate double run".</li>
+  <li><strong>Dashboard latency</strong> — for example "p95 168 ms at 1,048,576 registrations, 6 queries, measured with k6 at 20 concurrent users for 5 minutes; before the composite index it was 1.9 s and 61 queries".</li>
+</ul>
+
+<h3>Five interview questions this project answers with a story</h3>
+
+<ol>
+  <li>"Your job runs twice. What happens to the numbers?" — the unique key, the upsert, the batch dedupe, and the test.</li>
+  <li>"How do you know your dashboard is showing the truth?" — the equality invariant, the rebuild, and the reconciliation report.</li>
+  <li>"The page takes four seconds. Walk me through your diagnosis." — query counts first, then <code>EXPLAIN</code>, then the index, then the pre-aggregate, then the cache.</li>
+  <li>"Why keep raw payloads if you already parsed them?" — schema changes, parser bugs, audit, and the cost of re-fetching from a source that may not have the history.</li>
+  <li>"What is stale in your system right now, and is that acceptable?" — <code>computed_at</code>, the freshness target, and the product decision behind it.</li>
+</ol>
+
+<div class="callout callout--note">
+  <p class="callout__title">A note on the demo</p>
+  <p>Bring a terminal. Show the double ingest producing one set of numbers, the dead-letter replay, the query-budget test failing when you add a query, and the k6 output. A dashboard screenshot proves you can style a table; the four commands prove you can be trusted with data.</p>
+</div>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://www.postgresql.org/docs/17/using-explain.html">PostgreSQL — Using EXPLAIN</a> — how to read a plan, and why <code>ANALYZE, BUFFERS</code> is the version that tells the truth.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/querysets/#bulk-create">Django docs — <code>bulk_create()</code></a> — the <code>update_conflicts</code> and <code>unique_fields</code> arguments this capstone depends on.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/aggregation/">Django docs — Aggregation</a> — <code>annotate</code>, <code>Count</code> with <code>filter=</code>, and grouping by related fields.</li>
+    <li><a href="https://docs.celeryq.dev/en/stable/userguide/periodic-tasks.html">Celery — Periodic tasks</a> — Beat schedules, and why a scheduled task must be idempotent to be safe.</li>
+    <li><a href="https://docs.pytest.org/en/stable/">pytest</a> and <a href="https://pytest-django.readthedocs.io/">pytest-django</a> — fixtures and the <code>django_assert_max_num_queries</code> helper used above.</li>
+    <li><a href="https://k6.io/docs/">k6 documentation</a> — the load-test script that turns a latency claim into evidence.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Grade yourself against the <a href="#/p/capstone-rubric">rubric</a> before submitting: if a reviewer cannot generate a million rows and reproduce your p95 from the README, the pipeline will not be seen.</p>
+  <a class="btn" href="#/p/capstone-rubric">Open the rubric</a>
+</footer>

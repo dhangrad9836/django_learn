@@ -1,0 +1,656 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 2 · Data <span class="dot"></span> <span>Week 4</span></p>
+  <h1>Models &amp; migrations</h1>
+  <p class="lede">Until now CampusHub has been a list of dictionaries in a Python file, which is another way of saying it has no memory. This chapter gives the project a schema: three related tables, a migration history you can replay on any machine, an admin that replaces your seed script, and a database you can query from the shell.</p>
+  <ul class="meta-row">
+    <li>Chapter 04</li>
+    <li>Beginner</li>
+    <li>110 minutes</li>
+    <li>CampusHub v0.4</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Explain what an ORM buys you over hand-written SQL, and name the one thing it does not protect you from.</li>
+    <li>Define models with the field types and options that matter, including a foreign key with a deliberate <code>on_delete</code> policy.</li>
+    <li>Answer the <code>null</code> versus <code>blank</code> question precisely, for strings, numbers and dates.</li>
+    <li>Read a generated migration file and explain what each operation does to the database.</li>
+    <li>Run the migration workflow safely: <code>makemigrations</code>, <code>sqlmigrate</code>, <code>migrate</code>, <code>showmigrations</code>, and <code>--check</code> in CI.</li>
+    <li>Seed reproducible development data with an idempotent management command.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 03 complete and CampusHub v0.3 running: a base template, a course list rendered from a hard-coded Python list, and static files loading.</li>
+    <li>Your virtual environment active and Django 5.2 installed. Check with <code>python -m django --version</code>.</li>
+    <li>A clean working tree: <code>git status</code> should show nothing to commit. You are about to make a change that is worth reviewing on its own.</li>
+  </ul>
+</section>
+
+<h2>Why an ORM, and what it does not do</h2>
+
+<p>You already know how to talk to SQLite. The <code>sqlite3</code> module is in the standard library and this works:</p>
+
+<div class="code" data-file="raw_sql.py" data-lang="python">
+<pre><code class="language-python">import sqlite3
+
+conn = sqlite3.connect("db.sqlite3")
+rows = conn.execute(
+    "SELECT code, title FROM catalog_course WHERE is_published = ? ORDER BY code",
+    (True,),
+).fetchall()
+conn.close()
+</code></pre>
+</div>
+
+<p>That is not wrong, and there are places in a real project where you will write SQL. But look at what the query assumes. It assumes the table is called <code>catalog_course</code>, which is a name Django invented from the app label and the model name. It assumes the columns are called <code>code</code> and <code>title</code>, which stops being true the day you rename a field. It assumes SQLite syntax, so the day the project moves to PostgreSQL — Chapter 17 — somebody has to audit every string. And it returns tuples, so every caller has to remember that index 1 is the title.</p>
+
+<p>An <strong>ORM</strong> (object-relational mapper) is a layer that translates Python objects into rows and back. Django's version buys you five specific things:</p>
+
+<ul>
+  <li><strong>One API across databases.</strong> The same model code runs on SQLite in development and PostgreSQL in production. Backend differences live in the compiler, not in your views.</li>
+  <li><strong>A schema history.</strong> Migrations record every change to the schema as a reviewable Python file, so a teammate who clones the repository gets the same tables you have.</li>
+  <li><strong>Composable queries.</strong> A QuerySet is an object you can build up conditionally — a search filter added only when the user typed something — without string surgery.</li>
+  <li><strong>Parameter binding by construction.</strong> Values are passed separately from the SQL text, so user input cannot become SQL syntax.</li>
+  <li><strong>One definition, many consumers.</strong> The admin, forms, serializers and tests all derive their behaviour from the same model class.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The one thing the ORM does not protect you from</p>
+  <p>It does not validate data on its own. <code>Course.objects.create(credits=-40)</code> will happily write a negative integer to a <code>PositiveSmallIntegerField</code> when it reaches the database, because field validators run in <code>full_clean()</code> — which <code>save()</code> does not call. The database itself only enforces what the schema enforces: <code>NOT NULL</code>, <code>UNIQUE</code>, foreign keys and check constraints. Application-level validation is a separate layer, and Chapter 7 builds it with forms. Interviewers ask this because "Django validates my models" is a common and expensive misconception.</p>
+</div>
+
+<h2>A model is a class that describes a table</h2>
+
+<p>Each model class maps to one table. Each attribute maps to one column. Django adds an integer primary key called <code>id</code> unless you nominate another. The class name, lowercased and prefixed with the app label, becomes the table name: <code>Course</code> in the <code>catalog</code> app is <code>catalog_course</code>.</p>
+
+<p>Here is the schema for CampusHub. Read it before running anything: the relationships carry most of the design decisions.</p>
+
+<div class="code" data-file="catalog/models.py" data-lang="python">
+<pre><code class="language-python">from django.db import models
+
+
+class Department(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    code = models.CharField(max_length=8, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["code"]
+
+    def __str__(self):
+        return f"{self.code} — {self.name}"
+
+
+class Term(models.Model):
+    name = models.CharField(max_length=40)
+    code = models.CharField(max_length=12, unique=True)
+    starts_on = models.DateField()
+    ends_on = models.DateField()
+    is_active = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-starts_on"]
+
+    def __str__(self):
+        return self.name
+
+
+class Course(models.Model):
+    term = models.ForeignKey(Term, on_delete=models.CASCADE, related_name="courses")
+    department = models.ForeignKey(
+        Department, on_delete=models.PROTECT, related_name="courses"
+    )
+    code = models.CharField(max_length=12)
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    credits = models.PositiveSmallIntegerField(default=3)
+    capacity = models.PositiveSmallIntegerField(default=30)
+    is_published = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["department__code", "code"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["term", "code"], name="unique_course_per_term"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.code} · {self.title}"
+</code></pre>
+</div>
+
+<p>Three decisions in that file are worth defending out loud, because they are the kind of thing a code reviewer asks about.</p>
+
+<p><strong><code>on_delete=models.CASCADE</code> on <code>term</code></strong> means deleting a term deletes its courses. That is correct here: a course offering without a term is meaningless, and the alternative — orphan rows — is worse. <strong><code>on_delete=models.PROTECT</code> on <code>department</code></strong> means the database refuses to delete a department that still has courses. Deleting an academic department is a decision that should require a human being to move or explicitly delete its courses first. Django raises <code>ProtectedError</code>, which surfaces as a 500 in a view and a clear message in the admin.</p>
+
+<p><strong><code>unique=True</code> on <code>Department.code</code></strong> is enforced by the database, not by Python. Two concurrent requests creating <code>CS</code> cannot both win; the second gets an <code>IntegrityError</code>. And <strong>the <code>UniqueConstraint</code> on <code>(term, code)</code></strong> encodes a real rule: <code>CS101</code> can exist in Spring 2027 and again in Fall 2027, but only once per term. Getting that rule into the schema rather than into a view means it holds no matter which code path creates the row — a management command, the admin, a data import, or a future API.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">Why <code>__str__</code> is not cosmetic</p>
+  <p>The admin, the shell, the debug toolbar and every log line that prints an object use <code>__str__</code>. Without it you get <code>&lt;Course: Course object (3)&gt;</code>, which tells you nothing at 2 a.m. A useful <code>__str__</code> is short, unique enough to identify the row, and never triggers a query for a related object it does not already need. <code>f"{self.code} · {self.title}"</code> is two local columns; nothing is fetched.</p>
+</div>
+
+<h2>Fields, and the options that change behaviour</h2>
+
+<p>Choosing a field type is choosing a database column type plus a set of validators plus a default form widget. These are the ones you will use for years:</p>
+
+<table>
+  <thead>
+    <tr><th>Field</th><th>Column type</th><th>Use it for</th><th>Options that matter</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>CharField</code></td><td><code>varchar(n)</code></td><td>Short text with a known maximum</td><td><code>max_length</code> (required), <code>unique</code>, <code>db_index</code>, <code>choices</code></td></tr>
+    <tr><td><code>TextField</code></td><td><code>text</code></td><td>Unbounded prose</td><td><code>blank</code></td></tr>
+    <tr><td><code>PositiveSmallIntegerField</code></td><td><code>smallint</code> + check</td><td>Counts, credits, seats</td><td><code>default</code>, validators</td></tr>
+    <tr><td><code>BooleanField</code></td><td><code>boolean</code></td><td>Flags</td><td><code>default</code> (always set one)</td></tr>
+    <tr><td><code>DateField</code> / <code>DateTimeField</code></td><td><code>date</code> / <code>timestamp</code></td><td>Dates and moments</td><td><code>auto_now_add</code>, <code>auto_now</code>, <code>default=timezone.now</code></td></tr>
+    <tr><td><code>ForeignKey</code></td><td><code>bigint</code> + FK constraint</td><td>One-to-many</td><td><code>on_delete</code>, <code>related_name</code></td></tr>
+    <tr><td><code>DecimalField</code></td><td><code>numeric</code></td><td>Money</td><td><code>max_digits</code>, <code>decimal_places</code> (never use <code>FloatField</code> for money)</td></tr>
+    <tr><td><code>SlugField</code></td><td><code>varchar</code></td><td>URL-safe identifiers</td><td><code>unique</code>, <code>db_index</code></td></tr>
+  </tbody>
+</table>
+
+<p><code>choices</code> deserves a demonstration even though CampusHub does not need it yet. It constrains a field to a fixed set of values at the Python level and gives the admin a dropdown:</p>
+
+<div class="code" data-file="catalog/models.py (illustration — not part of CampusHub yet)" data-lang="python">
+<pre><code class="language-python">class Enrollment(models.Model):
+    class Status(models.TextChoices):
+        ENROLLED = "enrolled", "Enrolled"
+        WAITLISTED = "waitlisted", "Waitlisted"
+        DROPPED = "dropped", "Dropped"
+
+    status = models.CharField(
+        max_length=12, choices=Status.choices, default=Status.ENROLLED
+    )
+</code></pre>
+</div>
+
+<p>You will build exactly that model in <a href="#/c/06-data-modelling-and-relationships">Chapter 6</a>. Note what <code>choices</code> does <em>not</em> do: it does not add a database constraint. A raw <code>UPDATE</code> can still write <code>"banana"</code>. If the rule must hold against every writer, add a <code>CheckConstraint</code> — Chapter 6 shows the syntax.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">null vs blank: the interview question</p>
+  <p>They answer different questions. <code>null=True</code> changes the <em>database</em>: the column accepts <code>NULL</code>. <code>blank=True</code> changes <em>validation</em>: forms and <code>full_clean()</code> accept an empty value. For text fields, never set <code>null=True</code>: Django's convention is that "no text" is the empty string, so you would otherwise have two representations of nothing (<code>""</code> and <code>NULL</code>) and every query would need to check both. Use <code>blank=True</code> alone. For dates and numbers, <code>null=True, blank=True</code> is correct, because there is no sensible "empty integer" — a capacity of <code>0</code> means zero seats, which is a different fact from "unknown". Booleans should never be nullable: <code>BooleanField(default=False)</code> gives you two states and no third.</p>
+</div>
+
+<h2>Migrations are the schema's version control</h2>
+
+<p>A migration is a Python file describing a change to the database. Django generates it by comparing your models to the migration history. It is not a magic sync: the file is checked into Git, reviewed like code, and applied in order.</p>
+
+<figure class="figure">
+<pre class="diagram">  catalog/models.py             migration files              database
+  ─────────────────             ───────────────              ────────
+  class Course   ──makemigrations──▶ 0001_initial.py ──migrate──▶ CREATE TABLE ...
+                                              │
+                                     django_migrations
+                                     (what has run, and when)</pre>
+  <figcaption><b>Figure 1.</b> <code>makemigrations</code> writes code; <code>migrate</code> executes it and records the fact in the <code>django_migrations</code> table. Those are two different actions, and mixing them up is the most common source of confusion in a team.</figcaption>
+</figure>
+
+<p>Run the generator and read what it produced before applying it:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+# Migrations for 'catalog':
+#   catalog/migrations/0001_initial.py
+#     + Create model Department
+#     + Create model Term
+#     + Create model Course
+
+python manage.py sqlmigrate catalog 0001
+python manage.py migrate
+python manage.py showmigrations catalog
+</code></pre>
+</div>
+
+<p><code>sqlmigrate</code> prints the SQL Django will run, without running it. On SQLite you will see <code>CREATE TABLE</code> statements, index creation, and the unique constraint. Read it at least once per project; it is how you discover that a field you thought was cheap is actually a table rebuild.</p>
+
+<p>The generated file for the <code>Department</code> part looks like this. The rest of the file follows the same shape for <code>Term</code>, <code>Course</code> and the constraint.</p>
+
+<div class="code" data-file="catalog/migrations/0001_initial.py (first operation)" data-lang="python">
+<pre><code class="language-python">from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    initial = True
+
+    dependencies = []
+
+    operations = [
+        migrations.CreateModel(
+            name="Department",
+            fields=[
+                (
+                    "id",
+                    models.BigAutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                ("name", models.CharField(max_length=120, unique=True)),
+                ("code", models.CharField(max_length=8, unique=True)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+            ],
+            options={"ordering": ["code"]},
+        ),
+    ]
+</code></pre>
+</div>
+
+<p>Four properties of that file matter more than the syntax.</p>
+
+<ol>
+  <li><strong>It is a snapshot of one change, not of your models.</strong> Django stores the <em>difference</em>. That is why the file has no reference to your current <code>models.py</code> beyond the field definitions it copied.</li>
+  <li><strong><code>dependencies</code> forms a graph.</strong> An app's <code>0002</code> depends on <code>0001</code>; a migration that touches another app declares a cross-app dependency. <code>migrate</code> walks this graph, not the numbering.</li>
+  <li><strong><code>options</code> carries <code>Meta</code>.</strong> Change <code>ordering</code> and you get a migration that only edits options — no SQL at all on most backends.</li>
+  <li><strong>It is replayable.</strong> A new teammate clones the repository, runs <code>migrate</code>, and gets the same schema you have, on any machine, without a database dump.</li>
+</ol>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error that means "you forgot to migrate"</p>
+  <p><code>django.db.utils.OperationalError: no such table: catalog_course</code>. The models exist in Python, the migration file exists on disk, but the database has not been told. Run <code>python manage.py migrate</code>. The same message appears in a fresh container if the release step skips migrations — which is why <a href="#/c/17-deployment-with-docker">Chapter 17</a> makes <code>migrate</code> an explicit deploy step rather than something buried in an entrypoint script. If <code>migrate</code> reports "No migrations to apply" and the table is still missing, you are connected to a different database file than you think: print <code>settings.DATABASES["default"]["NAME"]</code>.</p>
+</div>
+
+<h3>The rules that keep a migration history usable</h3>
+
+<ul>
+  <li><strong>Never edit a migration that has been applied anywhere.</strong> Your local database already recorded it as done; editing the file changes nothing locally and breaks every environment that runs it fresh. Write a new migration instead.</li>
+  <li><strong>Commit migration files in the same commit as the model change.</strong> A model without its migration is a broken deployment waiting for a Friday afternoon.</li>
+  <li><strong>Run <code>makemigrations --check --dry-run</code> in CI.</strong> It exits non-zero when a model change has no migration. This single line prevents the most common "works on my machine" schema bug.</li>
+  <li><strong>In development, deleting <code>db.sqlite3</code> and re-running <code>migrate</code> is normal.</strong> In production it is data loss. Never run <code>migrate</code> with <code>--fake</code> unless you can explain exactly which applied state you are pretending to have.</li>
+  <li><strong>Squash when the history becomes noise</strong>, not before: <code>python manage.py squashmigrations catalog 0001 0004</code>. The squashed file replaces four for fresh databases; existing ones keep their recorded history.</li>
+</ul>
+
+<h2>The admin earns its keep</h2>
+
+<p>Django's admin is not a user-facing feature. It is an internal operations console that costs one decorator, and it is how you will inspect data for the rest of this course. Register the three models with just enough configuration to be usable:</p>
+
+<div class="code" data-file="catalog/admin.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+
+from .models import Course, Department, Term
+
+
+@admin.register(Department)
+class DepartmentAdmin(admin.ModelAdmin):
+    list_display = ("code", "name", "created_at")
+    search_fields = ("code", "name")
+
+
+@admin.register(Term)
+class TermAdmin(admin.ModelAdmin):
+    list_display = ("code", "name", "starts_on", "ends_on", "is_active")
+    list_filter = ("is_active",)
+    search_fields = ("code", "name")
+
+
+@admin.register(Course)
+class CourseAdmin(admin.ModelAdmin):
+    list_display = ("code", "title", "department", "term", "credits", "capacity", "is_published")
+    list_filter = ("is_published", "department", "term")
+    search_fields = ("code", "title")
+    list_select_related = ("department", "term")
+    autocomplete_fields = ("department", "term")
+</code></pre>
+</div>
+
+<p><code>list_select_related</code> is the first sighting of a theme that owns the next chapter: the change list renders 100 rows, each with a department and a term. Without the join, that is 201 queries. With it, one. <code>autocomplete_fields</code> replaces a dropdown of every term with a search box, which is the difference between a usable admin and a browser tab that never finishes loading once you have 2,000 courses.</p>
+
+<p>Create a login and look at it:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py createsuperuser
+python manage.py runserver
+# open http://127.0.0.1:8000/admin/
+</code></pre>
+</div>
+
+<h2>The shell is the fastest way to learn your data</h2>
+
+<p><code>python manage.py shell</code> starts a Python REPL with your settings loaded. Use it to check assumptions before you write a view:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py shell
+</code></pre>
+</div>
+
+<div class="code" data-file="shell session" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from catalog.models import Course, Department
+&gt;&gt;&gt; Course.objects.count()
+6
+&gt;&gt;&gt; course = Course.objects.first()
+&gt;&gt;&gt; course.title
+'Introduction to Programming'
+&gt;&gt;&gt; course.department.name          # reverse FK traversal, one query
+'Computer Science'
+&gt;&gt;&gt; Course.objects.filter(is_published=True, credits__gte=4).order_by("-credits")
+&lt;QuerySet [&lt;Course: CS231 · Data Structures&gt;, ...]&gt;
+&gt;&gt;&gt; Department.objects.create(code="PHYS", name="Physics")
+&lt;Department: PHYS — Physics&gt;
+</code></pre>
+</div>
+
+<p>That last line is a warning as much as a demonstration. Creating rows by hand is how a database drifts: your machine has a <code>PHYS</code> department, your teammate's does not, and a screenshot in the issue tracker shows something neither of you can reproduce. Seed data belongs in code.</p>
+
+<h2>Seed data belongs in a management command</h2>
+
+<p>A <strong>management command</strong> is a Python class under <code>&lt;app&gt;/management/commands/</code> that <code>manage.py</code> discovers automatically. It is the right home for demo data because it is versioned, runnable, idempotent and available in CI.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">mkdir -p catalog/management/commands
+touch catalog/management/__init__.py
+touch catalog/management/commands/__init__.py
+# PowerShell: New-Item -ItemType File catalog/management/__init__.py
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/management/commands/seed_catalog.py" data-lang="python">
+<pre><code class="language-python">from datetime import date
+
+from django.core.management.base import BaseCommand
+
+from catalog.models import Course, Department, Term
+
+COURSES = [
+    ("CS101", "Introduction to Programming", "CS", 4, 60),
+    ("CS231", "Data Structures", "CS", 4, 45),
+    ("CS340", "Databases", "CS", 3, 40),
+    ("CS350", "Web Engineering", "CS", 3, 35),
+    ("MATH201", "Discrete Mathematics", "MATH", 3, 50),
+    ("MATH310", "Linear Algebra", "MATH", 3, 45),
+]
+
+
+class Command(BaseCommand):
+    help = "Create an idempotent demo catalogue for CampusHub."
+
+    def handle(self, *args, **options):
+        cs, _ = Department.objects.get_or_create(
+            code="CS", defaults={"name": "Computer Science"}
+        )
+        math, _ = Department.objects.get_or_create(
+            code="MATH", defaults={"name": "Mathematics"}
+        )
+        departments = {"CS": cs, "MATH": math}
+
+        term, _ = Term.objects.get_or_create(
+            code="2027SP",
+            defaults={
+                "name": "Spring 2027",
+                "starts_on": date(2027, 1, 11),
+                "ends_on": date(2027, 5, 7),
+                "is_active": True,
+            },
+        )
+
+        created = 0
+        for code, title, dept_code, credits, capacity in COURSES:
+            _, was_created = Course.objects.get_or_create(
+                term=term,
+                code=code,
+                defaults={
+                    "title": title,
+                    "department": departments[dept_code],
+                    "credits": credits,
+                    "capacity": capacity,
+                    "is_published": True,
+                    "description": f"{title} for the Spring 2027 term.",
+                },
+            )
+            created += 1 if was_created else 0
+
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"{created} courses created; {Course.objects.count()} total in the database"
+            )
+        )
+</code></pre>
+</div>
+
+<p><code>get_or_create</code> is what makes the command safe to run twice. The second run finds every row and prints <code>0 courses created</code>. That property — <strong>idempotence</strong> — is what separates a seed script from a script that quietly duplicates your data every time someone runs it.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Write a data migration that unpublishes every course whose description is empty, and give it a working reverse operation. Apply it, confirm the row counts, then run <code>python manage.py migrate catalog 0001</code> to roll it back and confirm the reverse ran.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Data migrations use <code>apps.get_model</code> rather than importing your model class directly. That is not style: the historical model reflects the schema at that point in the migration graph, so a later field rename cannot break a migration written today.</p>
+    <div class="code" data-file="catalog/migrations/0002_unpublish_incomplete.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+
+
+def unpublish_incomplete(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    Course.objects.filter(description="").update(is_published=False)
+
+
+def republish_all(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    Course.objects.update(is_published=True)
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0001_initial")]
+
+    operations = [
+        migrations.RunPython(unpublish_incomplete, republish_all),
+    ]
+</code></pre>
+    </div>
+    <p>Generate the empty file with <code>python manage.py makemigrations catalog --empty --name unpublish_incomplete</code>, then fill in the two functions. Always supply the reverse callable: without it, rolling back raises <code>IrreversibleError</code> and you cannot return to a known state.</p>
+  </details>
+</div>
+
+<h2>The model is not the schema, and the schema is not the data</h2>
+
+<p>Keep the three layers separate in your head, because conflating them causes most production incidents:</p>
+
+<ul>
+  <li><strong>The model</strong> is Python. It describes intent and is what your code imports.</li>
+  <li><strong>The migration history</strong> is the ordered set of changes that produces the schema. It is code, reviewed and committed.</li>
+  <li><strong>The database</strong> is state: tables, rows and indexes. It can drift from both of the above, which is why <code>migrate</code> is an operation you perform and verify, never assume.</li>
+</ul>
+
+<p>One consequence worth internalising now: because the model is not the schema, a <code>save()</code> can succeed with data the model's validators would reject. Chapter 7 makes validation explicit; Chapter 6 puts the rules that must never be broken into the database as constraints.</p>
+
+<section class="quiz" data-quiz="04">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> You add <code>description = models.TextField(blank=True)</code> to a model that already has rows. Which statement is true?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Existing rows get <code>NULL</code>, so templates must handle both cases</button>
+      <button type="button" class="quiz__opt" data-opt="b">Existing rows get an empty string, because the column is <code>NOT NULL</code> with a default</button>
+      <button type="button" class="quiz__opt" data-opt="c">The migration fails and you must write a data migration first</button>
+      <button type="button" class="quiz__opt" data-opt="d">Django asks for a one-off default in an interactive prompt</button>
+    </div>
+    <p class="quiz__explain"><code>blank=True</code> affects validation only. <code>TextField</code> has an implicit default of <code>""</code>, and Django adds the column as <code>NOT NULL DEFAULT ''</code>, so existing rows are backfilled. Setting <code>null=True</code> would produce the two-representations problem instead. Note the contrast: adding a non-nullable <code>DateField</code> with no default does prompt for a one-off value.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> <code>makemigrations</code> reports "No changes detected" but your new field is clearly in <code>models.py</code>. What is the most likely cause?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The database is locked</button>
+      <button type="button" class="quiz__opt" data-opt="b">You must run <code>migrate</code> first</button>
+      <button type="button" class="quiz__opt" data-opt="c">The app is not in <code>INSTALLED_APPS</code>, or you passed the wrong app label</button>
+      <button type="button" class="quiz__opt" data-opt="d">The field needs <code>db_index=True</code> before Django will see it</button>
+    </div>
+    <p class="quiz__explain">Migration autodetection only scans models belonging to apps in <code>INSTALLED_APPS</code>. If <code>catalog</code> is missing there, the app is invisible to the migration machinery even though Python can import it. The second most common cause is a typo in the app label you passed on the command line.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> <code>Course.term</code> uses <code>CASCADE</code> and <code>Course.department</code> uses <code>PROTECT</code>. What happens when you delete a <code>Department</code> that has courses?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>ProtectedError</code> is raised and nothing is deleted</button>
+      <button type="button" class="quiz__opt" data-opt="b">The department is deleted and its courses become orphaned</button>
+      <button type="button" class="quiz__opt" data-opt="c">The department and all its courses are deleted</button>
+      <button type="button" class="quiz__opt" data-opt="d">The courses' <code>department_id</code> is set to <code>NULL</code></button>
+    </div>
+    <p class="quiz__explain"><code>PROTECT</code> prevents deletion of the referenced object by raising <code>ProtectedError</code>. That is why deleting a department requires moving or deleting its courses first. <code>CASCADE</code>, used for <code>term</code>, deletes dependants — the opposite policy, chosen deliberately because a course offering cannot exist without a term.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Why does the course commit migration files to Git instead of regenerating them on each machine?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Because <code>makemigrations</code> needs network access</button>
+      <button type="button" class="quiz__opt" data-opt="b">Because migrations contain the seeded data</button>
+      <button type="button" class="quiz__opt" data-opt="c">Because the files make the tests run faster</button>
+      <button type="button" class="quiz__opt" data-opt="d">Because they are the ordered, reviewed history that every environment replays identically</button>
+    </div>
+    <p class="quiz__explain">Regenerating on each machine produces different files with different names and no shared history, so two databases claim to be at the same state while differing. Committed migrations are the contract that makes <code>migrate</code> deterministic, and they are why a data migration written six months ago still runs correctly today.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Remove the <code>unique=True</code> from <code>Term.code</code>, run <code>makemigrations</code>, and read the generated operation. Run <code>sqlmigrate</code> on it. Then restore the option, generate the second migration, and apply both. Write two sentences in <code>NOTES.md</code> explaining why removing a uniqueness constraint on SQLite requires rebuilding the table.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Add <code>Meta.indexes = [models.Index(fields=["is_published", "term"])]</code> to <code>Course</code>, produce the migration, and apply it. Then run <code>python manage.py shell</code> and compare <code>Course.objects.filter(is_published=True, term__code="2027SP").explain()</code> before and after. Revert the index with a second migration so the schema you carry into Chapter 5 is unchanged, and explain why the revert is itself a migration rather than a deletion of the first file.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Design — on paper, without migrating — a <code>Prerequisite</code> model linking a course to other courses it requires. It needs a self-referential many-to-many relationship and a way to prevent a course from requiring itself. Write the model code, the constraint you would add, and a paragraph on how you would detect longer cycles (A requires B, B requires C, C requires A) before they reach the database. You will reuse this design in the Chapter 6 exercises.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.4</h2>
+  <p class="build__tag">campus_hub → catalog/models.py, catalog/admin.py, catalog/views.py, catalog/management/commands/seed_catalog.py, templates/catalog/course_list.html</p>
+
+  <p>This version replaces the hard-coded list from Chapter 3 with three tables. Everything the page shows now comes from the database, which means the page can be empty — and that is a feature, because it forces you to write the empty state.</p>
+
+  <p><strong>1. Create the models.</strong> Use the <code>catalog/models.py</code> listing above in full. No other fields, no <code>slug</code> yet: <a href="#/c/08-urls-views-and-class-based-views">Chapter 8</a> adds it through a data migration, which is a better lesson than adding it now and taking it for granted.</p>
+
+  <p><strong>2. Register the admin.</strong> Replace <code>catalog/admin.py</code> with the listing above.</p>
+
+  <p><strong>3. Point the view at the database.</strong> If your Chapter 3 view lives in <code>campus_hub/views.py</code>, move the catalogue view into <code>catalog/views.py</code> now; the project-level module keeps only <code>/health/</code>.</p>
+
+  <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.shortcuts import render
+
+from .models import Course
+
+
+def course_list(request):
+    courses = (
+        Course.objects.filter(is_published=True)
+        .select_related("department", "term")
+        .order_by("department__code", "code")
+    )
+    return render(request, "catalog/course_list.html", {"courses": courses})
+</code></pre>
+  </div>
+
+  <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import path
+
+from catalog import views as catalog_views
+
+from . import views
+
+urlpatterns = [
+    path("", catalog_views.course_list, name="course_list"),
+    path("health/", views.health, name="health"),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+  </div>
+
+  <p><strong>4. Render the rows.</strong> Replace the loop in <code>templates/catalog/course_list.html</code>. The card classes come from Chapter 3's <code>app.css</code>; if you named yours differently, keep your names and change only the variables.</p>
+
+  <div class="code" data-file="templates/catalog/course_list.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+
+{% block title %}Courses · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Spring 2027 catalogue&lt;/h1&gt;
+&lt;p class="muted"&gt;{{ courses|length }} published course{{ courses|length|pluralize }}&lt;/p&gt;
+
+&lt;ul class="course-grid"&gt;
+  {% for course in courses %}
+    &lt;li class="course-card"&gt;
+      &lt;p class="course-card__code"&gt;{{ course.department.code }} {{ course.code }}&lt;/p&gt;
+      &lt;h2&gt;{{ course.title }}&lt;/h2&gt;
+      &lt;p&gt;{{ course.description|truncatewords:18 }}&lt;/p&gt;
+      &lt;p class="course-card__meta"&gt;
+        {{ course.credits }} credits · {{ course.capacity }} seats ·
+        {{ course.term.name }}
+      &lt;/p&gt;
+    &lt;/li&gt;
+  {% empty %}
+    &lt;li&gt;No courses are published yet. Run
+      &lt;code&gt;python manage.py seed_catalog&lt;/code&gt;.&lt;/li&gt;
+  {% endfor %}
+&lt;/ul&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <p><strong>5. Add the seed command.</strong> Create the package directories and both <code>__init__.py</code> files, then save the command listing from this chapter as <code>catalog/management/commands/seed_catalog.py</code>.</p>
+
+  <p><strong>6. Migrate, seed and verify.</strong></p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+python manage.py sqlmigrate catalog 0001
+python manage.py migrate
+python manage.py seed_catalog
+python manage.py seed_catalog          # 0 created the second time
+
+python manage.py shell -c "from catalog.models import Course, Department, Term; print(Department.objects.count(), Term.objects.count(), Course.objects.count())"
+# 2 1 6
+
+python manage.py createsuperuser
+python manage.py runserver
+</code></pre>
+  </div>
+
+  <p>Check three things in the browser: <code>http://127.0.0.1:8000/</code> lists six courses grouped by department code; <code>/admin/</code> shows the three models with working search and filters; and deleting the <code>CS</code> department in the admin offers a <code>ProtectedError</code> rather than silently deleting six courses.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git add -A
+git commit -m "ch04: Department, Term and Course models with migrations, admin and seed data"
+</code></pre>
+  </div>
+
+  <div class="callout callout--warn">
+    <p class="callout__title">A decision you will have to undo in Chapter 9</p>
+    <p>Django's default user model is fine for now, and <code>Enrollment.student</code> will point at it through <code>settings.AUTH_USER_MODEL</code> in Chapter 6. In <a href="#/c/09-auth-users-and-permissions">Chapter 9</a> you will replace it with a custom <code>accounts.User</code> that carries a <code>role</code>. Swapping the user model after migrations exist is painful, so the course drops and recreates the development database at that point. <strong>In a real project, create the custom user model before your first <code>migrate</code>.</strong> The reason the course waits is pedagogical: you will feel the cost once, on a six-row database, instead of reading a warning you have no reason to believe.</p>
+  </div>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/models/">Django docs — Models</a> — the reference for every field and <code>Meta</code> option in this chapter.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/fields/">Django docs — Model field reference</a> — keep this open while designing a schema; the <code>null</code> and <code>blank</code> entries are worth reading in full.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/migrations/">Django docs — Migrations</a> — especially the "Historical models" and "Data migrations" sections.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/django-admin/#django-admin-makemigrations">Django docs — <code>makemigrations</code></a> — read the <code>--check</code> and <code>--dry-run</code> flags you will put in CI.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/options/#on-delete">Django docs — <code>on_delete</code></a> — the full list, including <code>SET_NULL</code>, <code>SET_DEFAULT</code> and <code>DO_NOTHING</code>, with the trade-offs of each.</li>
+    <li><a href="https://www.postgresql.org/docs/current/ddl-constraints.html">PostgreSQL docs — Constraints</a> — the database-level rules Django's constraints compile to, and the vocabulary to use in a design review.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="04-models-and-migrations">Mark chapter complete</button>
+</footer>

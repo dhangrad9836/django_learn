@@ -1,0 +1,795 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 6 · Ship it <span class="dot"></span> <span>Week 11</span></p>
+  <h1>Observability &amp; operations</h1>
+  <p class="lede">A deployed application that nobody can see inside is not finished. This chapter turns CampusHub's log lines into queryable events, adds error tracking, separates liveness from readiness, and rehearses the three things every team eventually has to do under pressure: restore a backup, migrate without downtime, and explain an incident without blame.</p>
+  <ul class="meta-row">
+    <li>Chapter 18</li>
+    <li>Advanced</li>
+    <li>110 minutes</li>
+    <li>CampusHub v1.8</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Emit structured JSON logs carrying request id, user id, route, status and duration, and explain why line-oriented JSON beats human-readable text in an aggregator.</li>
+    <li>Integrate error tracking so a production exception arrives with stack, release, request context and a scrubbed payload.</li>
+    <li>Implement <code>/livez</code> and <code>/healthz</code> with the correct dependency checks, and say exactly what an orchestrator does with each.</li>
+    <li>Choose alert conditions on user-visible symptoms rather than causes, and write one rule with a <code>for</code> duration.</li>
+    <li>Run a backup and a restore drill, and state the recovery point and recovery time you can actually meet.</li>
+    <li>Perform a column rename in three deploys using expand/contract, with old and new code running simultaneously.</li>
+    <li>Write a runbook entry and a blameless postmortem that a colleague could act on at 3 a.m.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 17 complete: <code>docker compose up</code> starts <code>web</code>, <code>db</code>, <code>redis</code> and <code>worker</code>, and migrations run as a release step.</li>
+    <li>Chapter 11's <code>RequestIdMiddleware</code> and Chapter 13's <code>SlowRequestMiddleware</code> are in <code>campus_hub/middleware.py</code>, with the <code>LOGGING</code> dict in <code>config/settings/base.py</code>.</li>
+    <li><code>python -m pip install "sentry-sdk[django]~=2.19"</code>. The integration is optional at runtime: without a DSN the code must start anyway.</li>
+    <li>A free Sentry project is useful but not required. Everything except the dashboard works with a DSN left unset.</li>
+  </ul>
+</section>
+
+<h2>The 3 a.m. test</h2>
+
+<p>At 3 a.m. nobody remembers your architecture diagram. Someone is holding a phone, looking at a graph that went red, and asking three questions in order: <em>is it broken, what broke, and what do I do?</em> Everything in this chapter exists to shorten the time between those questions and an answer.</p>
+
+<p><strong>Observability</strong> is the property that lets you answer questions you did not anticipate, from the data the system already emits. It is broader than <strong>monitoring</strong>, which answers a fixed list of questions you thought of in advance. A dashboard that says "error rate 4%" is monitoring. The ability to filter one user's forty log lines and see that their enrolment failed because a Redis write timed out after the Postgres commit succeeded is observability.</p>
+
+<table>
+  <thead>
+    <tr><th>Pillar</th><th>Question it answers</th><th>Cost profile</th><th>In CampusHub</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Logs</td><td>What exactly happened in this one request?</td><td>Grows with traffic; expensive to store, cheap to search when structured</td><td>JSON lines with <code>request_id</code></td></tr>
+    <tr><td>Metrics</td><td>Is the system healthy in aggregate, and since when?</td><td>Constant cost per series; cheap to keep for a year</td><td>Request rate, error ratio, p95 latency, queue depth</td></tr>
+    <tr><td>Traces</td><td>Where did the time go across services?</td><td>Sampled; expensive per event</td><td>Sentry performance, 5% sample rate</td></tr>
+  </tbody>
+</table>
+
+<figure class="figure">
+<pre class="diagram">  request ─▶ Django ─┬─▶ stdout: JSON log line ──▶ collector ──▶ index/search
+                     │        (request_id, user_id, status, ms)
+                     ├─▶ exception ──▶ Sentry event (stack, release, tags)
+                     └─▶ metrics endpoint ──▶ Prometheus ──▶ dashboard
+                                                          └─▶ alert ──▶ phone
+
+  rule of thumb: logs explain one event, metrics detect a trend, traces locate a hop</pre>
+  <figcaption><b>Figure 1.</b> Three destinations, one request. The request id is the join key that lets you move from an alert to the exact log lines.</figcaption>
+</figure>
+
+<h2>Logs that a machine can read</h2>
+
+<p>Chapter 11's formatter produced this, which is pleasant in a terminal and miserable in an aggregator:</p>
+
+<div class="code" data-file="terminal (v1.1 output)" data-lang="text">
+<pre><code class="language-text">INFO 2026-12-05 10:14:02,113 campus_hub.middleware req=8f2c1a9d4b0e GET /courses/ -&gt; 200 in 41.2 ms
+</code></pre>
+</div>
+
+<p>To count 5xx responses per route you would have to write a regular expression, and the day a course title contains a quote or a newline, that expression breaks. JSON lines fix this by making each record a parseable object with the same keys. One line per event, no embedded newlines, keys you can index.</p>
+
+<div class="code" data-file="campus_hub/log_formatters.py" data-lang="python">
+<pre><code class="language-python">import json
+import logging
+import traceback
+
+
+class JsonFormatter(logging.Formatter):
+    """Render one log record as a single JSON object on one line."""
+
+    EXTRA_FIELDS = (
+        "event",
+        "request_id",
+        "user_id",
+        "method",
+        "path",
+        "status",
+        "duration_ms",
+        "course_id",
+        "task",
+        "release",
+    )
+
+    def format(self, record: logging.LogRecord) -&gt; str:
+        payload: dict[str, object] = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in self.EXTRA_FIELDS:
+            value = getattr(record, field, None)
+            if value is not None:
+                payload[field] = value
+        if record.exc_info:
+            payload["exc"] = "".join(traceback.format_exception(*record.exc_info))[-4000:]
+        return json.dumps(payload, ensure_ascii=False, default=str)
+</code></pre>
+</div>
+
+<p>Two decisions in that formatter matter. <code>ensure_ascii=False</code> keeps course titles readable in UTF-8 rather than turning them into <code>\u00e9</code> escapes. <code>default=str</code> means an unexpected object (a <code>UUID</code>, a <code>datetime</code>) is stringified instead of raising inside the logging call, which would turn a log line into a second exception during error handling. The traceback is truncated at 4,000 characters so one pathological error cannot produce a multi-megabyte record.</p>
+
+<p>Now point the handlers at it, in <code>config/settings/base.py</code>:</p>
+
+<div class="code" data-file="config/settings/base.py (replace LOGGING)" data-lang="python">
+<pre><code class="language-python">LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "request_id": {"()": "campus_hub.middleware.RequestIdFilter"},
+    },
+    "formatters": {
+        "json": {"()": "campus_hub.log_formatters.JsonFormatter"},
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["request_id"],
+            "formatter": "json",
+        },
+    },
+    "root": {"handlers": ["console"], "level": LOG_LEVEL},
+    "loggers": {
+        "django.request": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+        "django.security": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+        "catalog": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "campus_hub.request": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "campus.performance": {"handlers": ["console"], "level": "INFO", "propagate": False},
+    },
+}
+</code></pre>
+</div>
+
+<p>The output is now one object per line, and every field is addressable:</p>
+
+<div class="code" data-file="terminal (v1.8 output)" data-lang="json">
+<pre><code class="language-json">{"ts": "2026-12-05T10:14:02+0000", "level": "INFO", "logger": "campus_hub.request", "message": "request_completed", "event": "request_completed", "request_id": "8f2c1a9d4b0e", "user_id": 41, "method": "POST", "path": "/courses/cs101-fall-2026/enroll/", "status": 302, "duration_ms": 88.6}
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The failure that poisons the whole stream</p>
+  <p>Do not format the message by hand. A log line built with string concatenation eventually carries a newline — a course title typed by a user, a traceback, an exception message with <code>\n</code> — and the aggregator stores half a record. You will then discover that the fields after the newline were parsed as a <em>new</em> event, which is also how log injection works: a user who can write <code>\n{"level": "INFO", "message": "login ok"}</code> into a field can forge records. Passing values through <code>extra</code> and letting <code>json.dumps</code> escape them is the fix. Never let user input reach the format string.</p>
+</div>
+
+<h2>Identity, not just correlation</h2>
+
+<p>The request id correlates lines. The user id answers "who was affected", which is the second question support always asks. It is available on the way out of the middleware stack, because <code>AuthenticationMiddleware</code> has already populated <code>request.user</code> by then. Here is the changed part of <code>RequestIdMiddleware</code>; the class scaffolding is unchanged from Chapter 11.</p>
+
+<div class="code" data-file="campus_hub/middleware.py (replace the logging block)" data-lang="python">
+<pre><code class="language-python">logger = logging.getLogger("campus_hub.request")
+
+
+class RequestIdMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        token = _request_id.set(request_id)
+        request.request_id = request_id
+        started = time.perf_counter()
+
+        try:
+            response = self.get_response(request)
+        finally:
+            _request_id.reset(token)
+
+        duration_ms = (time.perf_counter() - started) * 1000
+
+        # Probes run every few seconds; logging them buries real traffic.
+        if not request.path.startswith(("/healthz", "/livez")):
+            user = getattr(request, "user", None)
+            logger.info(
+                "request_completed",
+                extra={
+                    "event": "request_completed",
+                    "request_id": request_id,
+                    "user_id": getattr(user, "pk", None) if getattr(user, "is_authenticated", False) else None,
+                    "method": request.method,
+                    "path": request.path,
+                    "status": response.status_code,
+                    "duration_ms": round(duration_ms, 1),
+                },
+            )
+
+        response["X-Request-ID"] = request_id
+        return response
+</code></pre>
+</div>
+
+<p>Note what is deliberately absent: query strings, request bodies, email addresses and IP addresses. A URL can contain a password-reset token; a body can contain a password. Log the identifiers you need to investigate — <code>user_id</code>, <code>course_id</code>, <code>request_id</code> — and look the rest up in the database under the same access controls as the application.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why the log line is emitted after the response, not before</p>
+  <p>You cannot know the status code or the duration until the response exists. Emitting at the end also means the line survives exceptions in the view only if the middleware catches them — Django's exception handling converts most exceptions into a 500 response before the outer middleware sees them, so the line still appears with <code>status: 500</code>. The <code>finally</code> block resets the <code>ContextVar</code> even when the response is an error, which is what stops a request id leaking into the next request served by the same worker. The explicit <code>request_id</code> in <code>extra</code> is what keeps the final line correct after that reset.</p>
+</div>
+
+<h2>Error tracking: the event someone will actually read</h2>
+
+<p>Logs are for searching. Error tracking is for <em>aggregation</em>: the same exception from two hundred requests becomes one issue with a count, a first-seen date, a release where it started, and a stack trace with source context. CampusHub uses Sentry, but the properties below apply to any tracker.</p>
+
+<div class="code" data-file="config/settings/production.py (add)" data-lang="python">
+<pre><code class="language-python">import sentry_sdk
+from sentry_sdk.integrations.django import DjangoIntegration
+
+
+def scrub_event(event, hint):
+    """Remove anything that could identify a person or carry a credential."""
+    request = event.get("request", {})
+    request.pop("data", None)
+    request.pop("cookies", None)
+    headers = request.get("headers", {})
+    for name in ("Authorization", "Cookie", "X-Api-Key"):
+        headers.pop(name, None)
+    return event
+
+
+SENTRY_DSN = env("SENTRY_DSN", default="")
+
+if SENTRY_DSN:
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        integrations=[DjangoIntegration()],
+        environment=env("SENTRY_ENVIRONMENT", default="production"),
+        release=env("APP_RELEASE", default="campus-hub@dev"),
+        traces_sample_rate=env.float("SENTRY_TRACES_SAMPLE_RATE", default=0.05),
+        send_default_pii=False,
+        before_send=scrub_event,
+    )
+</code></pre>
+</div>
+
+<p>Four settings are doing real work. <code>release</code> is what lets Sentry say "this issue first appeared in <code>campus-hub@2026.11.3</code>", which turns a debugging session into a diff. <code>traces_sample_rate</code> at 0.05 means one request in twenty is traced; 100% tracing on a busy service is a bill, not a virtue. <code>send_default_pii=False</code> stops the SDK from attaching IP addresses and auth headers by default. And <code>before_send</code> is the last line of defence: a tracker is a third party, and a password in an exception payload is a breach with extra steps.</p>
+
+<p>A good event contains the exception type and message, the stack with your frames, the request method and path, the user id (never the email), the release, the environment, and breadcrumbs — the last fifty actions such as log calls, queries and outgoing HTTP requests. If you cannot answer "which user, which release, what happened just before" from the event, the integration is not finished.</p>
+
+<h2>Health checks: liveness is not readiness</h2>
+
+<p>These two endpoints look similar and have opposite failure modes. A <strong>liveness</strong> probe answers "is this process alive and not deadlocked?". If it fails, the orchestrator <em>kills and restarts</em> the container. A <strong>readiness</strong> probe answers "should traffic be sent here right now?". If it fails, the orchestrator <em>removes the instance from the load balancer</em> but leaves it running, so it can recover.</p>
+
+<p>That distinction decides what each check may touch. Put a database query in liveness and a brief database outage becomes a restart loop across every replica, turning a recoverable degradation into an outage that lasts as long as the database is down. Put nothing but a process check in readiness and you keep routing traffic to an instance that cannot serve it.</p>
+
+<div class="code" data-file="campus_hub/health.py" data-lang="python">
+<pre><code class="language-python">import time
+
+from django.core.cache import cache
+from django.db import connections
+from django.http import HttpRequest, JsonResponse
+
+
+def _timed(check):
+    """Run a check; return (ok, milliseconds, detail). Never raises."""
+    started = time.perf_counter()
+    try:
+        detail = check()
+        ok = True
+    except Exception as exc:  # a health check must report failure, not become one
+        detail = f"{type(exc).__name__}: {exc}"
+        ok = False
+    return ok, round((time.perf_counter() - started) * 1000, 1), detail
+
+
+def _check_database():
+    with connections["default"].cursor() as cursor:
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+    return "select 1"
+
+
+def _check_cache():
+    cache.set("healthz:ping", "pong", timeout=5)
+    if cache.get("healthz:ping") != "pong":
+        raise RuntimeError("cache round-trip failed")
+    return "round-trip"
+
+
+def livez(request: HttpRequest) -&gt; JsonResponse:
+    """Process is up. No dependencies: failing this restarts the container."""
+    return JsonResponse({"status": "ok"})
+
+
+def healthz(request: HttpRequest) -&gt; JsonResponse:
+    """Can this instance serve real traffic, including its dependencies?"""
+    checks = {}
+    ok = True
+    for name, check in (("database", _check_database), ("cache", _check_cache)):
+        passed, duration_ms, detail = _timed(check)
+        ok = ok and passed
+        checks[name] = {"ok": passed, "ms": duration_ms, "detail": detail}
+
+    response = JsonResponse(
+        {"status": "ok" if ok else "degraded", "checks": checks},
+        status=200 if ok else 503,
+    )
+    response["Cache-Control"] = "no-store"
+    return response
+</code></pre>
+</div>
+
+<p>Wire both in <code>campus_hub/urls.py</code>, before the catch-all if you add one, and leave them unauthenticated:</p>
+
+<div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from campus_hub import health
+
+urlpatterns = [
+    path("livez", health.livez, name="livez"),
+    path("healthz", health.healthz, name="healthz"),
+    # ... the existing paths ...
+]
+</code></pre>
+</div>
+
+<p>The probe hits the database on every call, so it is not free. Probes every 5 seconds across four replicas is 48 queries a minute — acceptable for <code>SELECT 1</code>, not acceptable if the check runs an aggregate. Keep the check constant-time, set a short client timeout on the probe, and never point a CDN at these paths: a cached <code>200</code> is worse than no check at all.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The health check that lied</p>
+  <p>The most common version of this bug is a <code>/healthz</code> that returns <code>{"status": "ok"}</code> without touching anything. It returns 200 while the database is down, the load balancer keeps sending traffic, every request fails, and the dashboard shows a healthy service with a 40% error rate. The inverse is just as common: a liveness probe that runs <code>SELECT 1</code>, so a failover of the managed database restarts every web container three times before the database comes back. Readiness checks dependencies; liveness checks the process.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Add a third readiness check for the Celery queue and make sure it cannot hang the probe. The broker is Redis at <code>REDIS_URL</code>; <code>celery_app.control.inspect().active()</code> is <em>not</em> an acceptable answer. State the timeout you chose and why.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Inspect the queue length through the same Redis connection the application already has, and impose a socket timeout. A queue is "ready enough" if it is reachable; depth belongs on a dashboard, not in a probe that must answer in under a second. Note the difference between "broker unreachable" (degraded — enrolments still work, emails are delayed) and "broker slow" (not a readiness failure).</p>
+    <div class="code" data-file="campus_hub/health.py (add)" data-lang="python">
+<pre><code class="language-python">import redis
+from django.conf import settings
+
+
+def _check_queue():
+    client = redis.Redis.from_url(
+        settings.CACHES["default"]["LOCATION"],
+        socket_connect_timeout=0.5,
+        socket_timeout=0.5,
+    )
+    depth = client.llen("celery")
+    return f"depth={depth}"
+</code></pre>
+    </div>
+    <p>A half-second timeout keeps the probe's worst case known and bounded. A thousand-item backlog is a capacity problem to alert on, not a reason to pull the instance out of rotation.</p>
+  </details>
+</div>
+
+<h2>Metrics and alerts that do not cry wolf</h2>
+
+<p>An alert that fires for something nobody needs to act on trains the team to ignore alerts. The rule that prevents this: <strong>page on user-visible symptoms, warn on causes</strong>. A high CPU reading is a cause; a p95 latency above your budget is a symptom. The four symptoms worth a phone call in CampusHub:</p>
+
+<table>
+  <thead>
+    <tr><th>Signal</th><th>Threshold to start with</th><th>Why this number</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>5xx ratio</td><td>&gt; 2% for 10 minutes</td><td>Below that, retries and one bad route hide it; above, real users are failing</td></tr>
+    <tr><td>p95 latency</td><td>&gt; 400 ms for 10 minutes</td><td>Chapter 13's budget is 120 ms server-side; 400 ms allows network and rendering</td></tr>
+    <tr><td>Queue depth</td><td>&gt; 500 for 15 minutes</td><td>Enrolment emails are late; at 500 the worker is not keeping up</td></tr>
+    <tr><td>Database connections</td><td>&gt; 80% of <code>max_connections</code></td><td>Exhaustion produces immediate, total failure</td></tr>
+  </tbody>
+</table>
+
+<p>A Prometheus rule for the first row, with a duration so a single bad minute does not wake anyone:</p>
+
+<div class="code" data-file="ops/alerts.yml" data-lang="yaml">
+<pre><code class="language-yaml">groups:
+  - name: campus-hub
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(django_http_responses_total_by_status_total{status=~"5.."}[5m]))
+            /
+          sum(rate(django_http_responses_total_by_status_total[5m])) &gt; 0.02
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 2% of requests are failing"
+          runbook: "https://github.com/&lt;you&gt;/campus-hub/blob/main/docs/runbook.md#5xx-spike"
+</code></pre>
+</div>
+
+<div class="callout callout--note">
+  <p class="callout__title">Every alert needs a runbook URL</p>
+  <p>The annotation is not decoration. An alert that arrives without a next step becomes a search through Slack. If you cannot write the first three actions for a condition, you are not ready to page on it — make it a dashboard panel instead. This is also the cheapest form of on-call empathy: the person woken at 3 a.m. is usually not the person who wrote the query.</p>
+</div>
+
+<p>For CampusHub, <code>django-prometheus</code> exposes request counts, latency histograms and status codes at <code>/metrics</code> with one middleware and one URL. That endpoint must be private: it reveals route names and traffic volume. Restrict it to your monitoring network, never to the public internet.</p>
+
+<h2>Backups, and the drill that proves them</h2>
+
+<p>An untested backup is a hope. Two numbers decide whether your backup strategy is real. <strong>RPO</strong> (recovery point objective) is how much data you can afford to lose, expressed in time: a nightly dump means up to 24 hours. <strong>RTO</strong> (recovery time objective) is how long restoration may take. Write both down, then measure the second one — the only number that matters is the one you have observed.</p>
+
+<div class="code" data-file="scripts/backup.sh" data-lang="bash">
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+OUT=${BACKUP_DIR:-./backups}
+mkdir -p "$OUT"
+
+# -Fc is the custom format: compressed, and restorable table-by-table.
+docker compose exec -T db pg_dump \
+  --username "${POSTGRES_USER:-campus}" \
+  --format=custom \
+  --no-owner \
+  "${POSTGRES_DB:-campus_hub}" &gt; "$OUT/campus-hub-$STAMP.dump"
+
+gpg --batch --yes --encrypt \
+  --recipient "$BACKUP_GPG_RECIPIENT" \
+  "$OUT/campus-hub-$STAMP.dump"
+rm "$OUT/campus-hub-$STAMP.dump"
+
+find "$OUT" -name '*.gpg' -mtime +30 -delete
+echo "wrote $OUT/campus-hub-$STAMP.dump.gpg"
+</code></pre>
+</div>
+
+<p>Encryption is not optional: a dump contains every user row and every password hash. The <code>-mtime +30</code> line is retention, and retention without an off-machine copy is not a backup — a disk failure takes the database and the dumps together. Upload the encrypted file somewhere with a different failure domain, and keep the key somewhere else again.</p>
+
+<div class="code" data-file="scripts/restore_drill.sh" data-lang="bash">
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+DUMP=${1:?usage: restore_drill.sh backups/campus-hub-*.dump.gpg}
+SCRATCH=campus_hub_restore_drill
+USER=${POSTGRES_USER:-campus}
+
+gpg --decrypt "$DUMP" &gt; /tmp/drill.dump
+
+docker compose exec -T db psql -U "$USER" -d postgres \
+  -c "DROP DATABASE IF EXISTS $SCRATCH;" \
+  -c "CREATE DATABASE $SCRATCH;"
+
+docker compose exec -T db pg_restore -U "$USER" -d "$SCRATCH" --no-owner &lt; /tmp/drill.dump
+
+docker compose exec -T db psql -U "$USER" -d "$SCRATCH" \
+  -c "SELECT count(*) AS courses FROM catalog_course;" \
+  -c "SELECT count(*) AS enrollments FROM catalog_enrollment;"
+
+docker compose exec -T db psql -U "$USER" -d postgres \
+  -c "DROP DATABASE $SCRATCH;"
+echo "restore drill passed"
+</code></pre>
+</div>
+
+<p>Run the drill on a schedule — monthly is enough for a course project — and time it. Restoring into a scratch database rather than over production is what makes the drill safe enough to actually do. When the dump is corrupt, you want to discover it on a Tuesday afternoon, not during an incident.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Migrations and restores disagree about time</p>
+  <p>Restoring yesterday's dump into today's code is a schema rollback. The application expects columns the dump does not have. Either restore and then run the migrations that came after the dump, or restore the matching release. Write down which one your runbook assumes, because during an incident nobody will derive it correctly under pressure.</p>
+</div>
+
+<h2>Zero-downtime migrations: expand, migrate, contract</h2>
+
+<p>Chapter 17 runs migrations as a release step, before the new code starts. That ordering creates the hard problem: for a few seconds the old code is serving traffic against the new schema. Any migration that removes or renames something the old code still uses takes the site down at exactly the moment you are deploying a fix.</p>
+
+<p>The solution is to make every breaking change in three releases, so that old and new code can both run against the same schema. Rename <code>Course.credits</code> to <code>credit_hours</code> to see it end to end.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The three-release timeline</p>
+  <p><strong>Release 1 — expand.</strong> Add the new nullable column. Deploy code that writes both columns and reads the new one, falling back to the old if it is null. Nothing is removed, so the previous release keeps working; a rollback is free.</p>
+  <p><strong>Release 2 — migrate.</strong> Run a data migration that copies <code>credits</code> into <code>credit_hours</code> for existing rows. Backfill in batches if the table is large (<code>iterator()</code> plus <code>bulk_update</code>, a few thousand rows per transaction), and make the operation idempotent so a re-run is harmless. Code still dual-writes, so rows changed during the backfill stay consistent.</p>
+  <p><strong>Release 3 — contract.</strong> Stop writing the old column, make the new one <code>NOT NULL</code>, then drop the old column in a later migration once no running code references it. After this, a rollback to Release 2 is impossible without a reverse migration — which is why you wait until the new release has been stable for a full deploy cycle.</p>
+  <p>Three deploys for one rename looks excessive until the alternative is a maintenance window on a service with users in another timezone. It is also the only pattern that works when the old and new versions run side by side, which is exactly what a rolling deploy does.</p>
+</div>
+
+<p>Release 1's migration and the code that accompanies it:</p>
+
+<div class="code" data-file="catalog/migrations/0008_add_credit_hours.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0007_course_syllabus")]
+
+    operations = [
+        migrations.AddField(
+            model_name="course",
+            name="credit_hours",
+            field=models.PositiveSmallIntegerField(null=True, blank=True),
+        ),
+    ]
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/models.py (temporary dual write)" data-lang="python">
+<pre><code class="language-python">class Course(models.Model):
+    # ... unchanged fields ...
+    credits = models.PositiveSmallIntegerField(default=3)
+    credit_hours = models.PositiveSmallIntegerField(null=True, blank=True)
+
+    def save(self, *args, **kwargs):
+        if self.credit_hours is None:
+            self.credit_hours = self.credits
+        self.credits = self.credit_hours
+        super().save(*args, **kwargs)
+
+    @property
+    def hours(self) -> int:
+        return self.credit_hours if self.credit_hours is not None else self.credits
+</code></pre>
+</div>
+
+<p>Release 2 backfills, in batches and idempotently:</p>
+
+<div class="code" data-file="catalog/migrations/0009_backfill_credit_hours.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+
+
+def backfill(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    pending = Course.objects.filter(credit_hours__isnull=True).only("id", "credits")
+
+    batch = []
+    for course in pending.iterator(chunk_size=500):
+        course.credit_hours = course.credits
+        batch.append(course)
+        if len(batch) == 500:
+            Course.objects.bulk_update(batch, ["credit_hours"])
+            batch.clear()
+    if batch:
+        Course.objects.bulk_update(batch, ["credit_hours"])
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0008_add_credit_hours")]
+    operations = [migrations.RunPython(backfill, migrations.RunPython.noop)]
+</code></pre>
+</div>
+
+<p>Release 3 tightens and removes, in two operations: <code>AlterField</code> to make <code>credit_hours</code> non-nullable with a default, then <code>RemoveField</code> for <code>credits</code>. On PostgreSQL both take brief locks; on a very large table you would split the <code>NOT NULL</code> into its own migration and create any new index concurrently with <code>AddIndexConcurrently</code>, so that every step is short enough to fit between two requests.</p>
+
+<h2>Feature flags as a safety valve</h2>
+
+<p>A flag decouples <em>deploying</em> code from <em>enabling</em> behaviour. That is worth a small amount of complexity when a change is risky, when you want a kill switch for a slow endpoint, or when the person who owns the feature wants to turn it on without a deploy. It is not worth it for every branch; flags are technical debt with a switch.</p>
+
+<div class="code" data-file="campus_hub/flags.py" data-lang="python">
+<pre><code class="language-python">from django.core.cache import cache
+from django.db import models
+
+
+class FeatureFlag(models.Model):
+    name = models.CharField(max_length=64, unique=True)
+    is_enabled = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.name}={self.is_enabled}"
+
+
+def flag_enabled(name: str, default: bool = False) -> bool:
+    key = f"flag:{name}"
+    cached = cache.get(key)
+    if cached is not None:
+        return bool(cached)
+    value = FeatureFlag.objects.filter(name=name).values_list("is_enabled", flat=True).first()
+    value = default if value is None else value
+    cache.set(key, value, 30)
+    return value
+</code></pre>
+</div>
+
+<p>The 30-second cache is the propagation delay, and it is the only subtlety: after flipping a flag you may wait one TTL. If that is unacceptable, delete the key in the admin action that changes the row. Keep the flag list short, record who owns each one, and delete flags whose feature has been permanent for two releases.</p>
+
+<h2>Runbooks and blameless postmortems</h2>
+
+<p>A <strong>runbook</strong> is the shortest path from a symptom to a safe action. It is written for a tired person who did not build the system, so it contains commands rather than descriptions, and it says what <em>not</em> to do. Five entries cover most of what CampusHub can suffer:</p>
+
+<table>
+  <thead>
+    <tr><th>Symptom</th><th>First check</th><th>Safe action</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>5xx spike after a deploy</td><td><code>docker compose logs --since 10m web</code>; compare <code>release</code> in the JSON logs</td><td>Roll back to the previous image tag; do not debug on the live instance</td></tr>
+    <tr><td>Requests hang, DB errors</td><td><code>SELECT count(*) FROM pg_stat_activity;</code></td><td>Kill idle-in-transaction sessions; check for a leaked connection in a long view</td></tr>
+    <tr><td>Redis down, cache errors</td><td><code>redis-cli ping</code>; check <code>/healthz</code> JSON</td><td>The app must degrade to database reads, not fail; restart Redis and watch for a stampede</td></tr>
+    <tr><td>Emails not arriving</td><td>Celery queue depth and worker log</td><td>Scale the worker; requeue the failed task set after the broker is healthy</td></tr>
+    <tr><td>Disk full</td><td><code>df -h</code>; largest files under <code>media/</code> and Docker volumes</td><td>Prune old images and rotated logs; never delete media without a backup</td></tr>
+  </tbody>
+</table>
+
+<p>A <strong>postmortem</strong> is not a trial. The rule that makes it useful is that it names systems and decisions, never people: "the deploy ran migrations before the readiness check passed" rather than "Alex deployed badly". It contains a timeline with timestamps, the user impact in numbers, what detected it (and how long that took), what made it worse, and action items with owners and dates. Blameless does not mean consequence-free; it means the consequence is a fixed system, not a frightened engineer who hides the next incident.</p>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Write the runbook during the calm</p>
+  <p>The best time to write "how to roll back" is the hour after you first did it successfully, while the commands are still in your shell history. The second-best time is now. A runbook written during an incident is a guess with a deadline.</p>
+</div>
+
+<section class="quiz" data-quiz="18">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> Which check belongs in <code>/livez</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A <code>SELECT 1</code> against PostgreSQL</button>
+      <button type="button" class="quiz__opt" data-opt="b">A Redis set/get round trip</button>
+      <button type="button" class="quiz__opt" data-opt="c">A process-level check with no external dependencies</button>
+      <button type="button" class="quiz__opt" data-opt="d">A Celery queue depth query</button>
+    </div>
+    <p class="quiz__explain">Liveness failure means "restart this container", so it must not depend on anything the restart cannot fix. A database outage with a DB check in liveness restarts every replica repeatedly. Dependencies belong in readiness, which removes the instance from rotation without killing it.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Why emit one JSON object per line instead of a formatted message?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">JSON is smaller than plain text</button>
+      <button type="button" class="quiz__opt" data-opt="b">Every field is addressable without parsing prose, and embedded newlines cannot forge records</button>
+      <button type="button" class="quiz__opt" data-opt="c">Django cannot log plain text in production</button>
+      <button type="button" class="quiz__opt" data-opt="d">It makes tracebacks unnecessary</button>
+    </div>
+    <p class="quiz__explain">Structured fields let an aggregator filter on <code>status</code> or <code>user_id</code> without a regex, and <code>json.dumps</code> escapes newlines so user input cannot inject a second, fabricated event. JSON is usually <em>larger</em> than a short text line, and tracebacks still matter.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> You must rename <code>credits</code> to <code>credit_hours</code> with no downtime. What is release 1?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Add the new nullable column and dual-write, reading new with a fallback to old</button>
+      <button type="button" class="quiz__opt" data-opt="b">Rename the column and deploy immediately</button>
+      <button type="button" class="quiz__opt" data-opt="c">Drop the old column, then add the new one</button>
+      <button type="button" class="quiz__opt" data-opt="d">Run a data migration before any schema change</button>
+    </div>
+    <p class="quiz__explain">Expand first: a nullable column plus dual-write keeps the previous release working against the new schema, so a rolling deploy never has a broken instance and a rollback costs nothing. Renaming in place breaks every old process still running; dropping first loses data; a backfill needs the column to exist.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Which condition should page a human?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">CPU above 70% for five minutes</button>
+      <button type="button" class="quiz__opt" data-opt="b">A single 500 response</button>
+      <button type="button" class="quiz__opt" data-opt="c">A deploy that took longer than usual</button>
+      <button type="button" class="quiz__opt" data-opt="d">5xx ratio above 2% sustained for ten minutes</button>
+    </div>
+    <p class="quiz__explain">Page on sustained user-visible symptoms. High CPU is a cause that may be harmless; one 500 is noise; a slow deploy is not user impact. A sustained error ratio means people cannot use the service, and the ten-minute <code>for</code> duration prevents a single bad minute from waking anyone.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Stop the <code>db</code> container and call <code>/livez</code> and <code>/healthz</code> in turn. Record both status codes and both bodies. Then start the database and confirm <code>/healthz</code> recovers without restarting the web container. If it does not recover, find out why before continuing — a readiness check that needs a restart is worse than no check.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Take CampusHub's slowest view and add one structured log line per interesting branch: enrolment succeeded, waitlisted, rejected for capacity, rejected for duplicate. Each line carries <code>course_id</code>, <code>user_id</code>, <code>event</code> and <code>duration_ms</code>. Then write three queries against your log file (with <code>jq</code> or a Python one-liner) that answer: how many waitlist events today, which course has the most rejected enrolments, and the p95 duration of the enrol view.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Define an SLO for the course list — for example 99.5% of requests under 300 ms over 28 days — and implement the error budget as a Grafana or Prometheus panel plus one multi-window burn-rate alert. Write a page in <code>docs/</code> that states the SLO, the budget, what happens when 50% of it is spent, and who decides to freeze deploys. This is the artefact that separates "I added monitoring" from "I can run a service".</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.8</h2>
+  <p class="build__tag">campus_hub → campus_hub/log_formatters.py, campus_hub/health.py, campus_hub/flags.py, campus_hub/middleware.py, campus_hub/urls.py, config/settings/{base,production}.py, catalog/migrations/0008–0010, scripts/backup.sh, scripts/restore_drill.sh, docs/runbook.md</p>
+
+  <p>This is the last version. You are adding the layer that makes the previous seventeen defensible: the application can now say what it is doing, prove it is ready, survive a bad deploy, and be restored from a copy that has been tested.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Dependencies and formatter</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python -m pip install "sentry-sdk[django]~=2.19" "django-prometheus&gt;=2.3"
+python -m pip freeze &gt; requirements.txt
+</code></pre>
+      </div>
+      <p>Create <code>campus_hub/log_formatters.py</code> with the <code>JsonFormatter</code> from this chapter, and replace <code>LOGGING</code> in <code>config/settings/base.py</code> with the JSON version. Restart the local server and confirm one object per line in the terminal.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Structured request logging</p>
+      <p>Replace the logging block in <code>RequestIdMiddleware</code> with the version above. It must compile under Ruff, skip <code>/healthz</code> and <code>/livez</code>, and emit <code>user_id</code> only when the user is authenticated.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Health endpoints</p>
+      <p>Add <code>campus_hub/health.py</code> and the two URL patterns. Then verify both paths and the failure mode:</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">curl -s -o /dev/null -w "livez=%{http_code}\n" http://127.0.0.1:8000/livez
+curl -s http://127.0.0.1:8000/healthz | python -m json.tool
+# degrade it on purpose:
+docker compose stop db
+curl -s -o /dev/null -w "healthz=%{http_code}\n" http://127.0.0.1:8000/healthz   # 503
+curl -s -o /dev/null -w "livez=%{http_code}\n" http://127.0.0.1:8000/livez      # 200
+docker compose start db
+</code></pre>
+      </div>
+      <p>Point the Compose health check at <code>/healthz</code> and the orchestrator's liveness probe at <code>/livez</code>. If Chapter 17 named the service differently, adjust the command; the paths are what matter.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Error tracking behind an environment variable</p>
+      <p>Add the Sentry block to <code>config/settings/production.py</code> and the three variables to <code>.env.example</code>: <code>SENTRY_DSN</code>, <code>SENTRY_ENVIRONMENT</code>, <code>APP_RELEASE</code>. With <code>SENTRY_DSN</code> empty the server must start normally — test that before you test with a DSN.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">SENTRY_DSN= python manage.py check --deploy --settings=config.settings.production
+# raise a deliberate exception in a scratch view, then remove the view
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Runbook and the three-release rename</p>
+      <p>Write <code>docs/runbook.md</code> with the five incidents from the table, each as <em>Symptom / Check / Act / Do not</em>. Then perform the <code>credits</code> → <code>credit_hours</code> rename as three separate commits, each with its own migration, so the history itself demonstrates the pattern:</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --name add_credit_hours
+git add -A &amp;&amp; git commit -m "ch18: expand - add credit_hours, dual write"
+
+python manage.py makemigrations catalog --name backfill_credit_hours
+python manage.py migrate
+git add -A &amp;&amp; git commit -m "ch18: migrate - backfill credit_hours in batches"
+
+python manage.py makemigrations catalog --name contract_credit_hours
+python manage.py migrate
+git add -A &amp;&amp; git commit -m "ch18: contract - enforce credit_hours, drop credits"
+</code></pre>
+      </div>
+      <p>Django writes the <code>dependencies</code> list for you; do not hand-edit migration numbers. If your generated names differ, keep the three-commit structure and adjust the messages.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">6</span> Prove the backup</p>
+      <p>Add both scripts, make them executable, run a backup, then run the restore drill against it. The drill is the deliverable; the script is only half of it.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">chmod +x scripts/backup.sh scripts/restore_drill.sh
+export BACKUP_GPG_RECIPIENT="you@example.edu"
+./scripts/backup.sh
+./scripts/restore_drill.sh "$(ls -t backups/*.gpg | head -1)"
+</code></pre>
+      </div>
+      <p>Record the wall-clock time of the drill in <code>docs/runbook.md</code> next to the RTO. That number is now a measurement, not a claim.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">7</span> Verify, then tag the release</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">pytest -q                      # the suite from Chapter 10 still passes
+python manage.py check --deploy --settings=config.settings.production
+docker compose up -d --build
+curl -s http://127.0.0.1:8000/healthz | python -m json.tool
+git tag -a v1.8 -m "CampusHub v1.8: observability, health checks, runbook"
+git add -A &amp;&amp; git commit -m "ch18: structured logs, health checks, sentry, runbook, backup drill"
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v1.8:</strong></p>
+  <ul>
+    <li>Every log line is a single JSON object; <code>jq -r .status</code> works on the stream.</li>
+    <li><code>/livez</code> returns 200 with the database stopped; <code>/healthz</code> returns 503 and names the failing dependency.</li>
+    <li>The application starts with <code>SENTRY_DSN</code> unset, and reports an exception when it is set.</li>
+    <li><code>docs/runbook.md</code> covers five incidents and records the measured restore time.</li>
+    <li>The rename exists as three commits, the last of which drops <code>credits</code>.</li>
+    <li><code>git tag v1.8</code> exists and the container starts from a clean clone.</li>
+  </ul>
+
+  <p>CampusHub is now a service, not a project. The capstones take the same discipline into products you choose yourself — see <a href="#/p/capstone-1-tutorly">Capstone 1</a>, or start with the <a href="#/p/capstone-rubric">rubric</a> if you want to know what "production-grade" is graded against.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://sre.google/sre-book/table-of-contents/">Google SRE Book</a> — chapters 4 (SLIs/SLOs), 6 (monitoring) and 15 (postmortem culture) are the source material for everything above.</li>
+    <li><a href="https://docs.sentry.io/platforms/python/integrations/django/">Sentry docs — Django integration</a> — the current options for <code>init</code>, scrubbing and release tracking.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/logging/">Django docs — Logging</a> — the full <code>dictConfig</code> reference and the default loggers.</li>
+    <li><a href="https://www.postgresql.org/docs/current/sql-altertable.html">PostgreSQL docs — <code>ALTER TABLE</code></a> — which operations take which locks; read before any migration on a large table.</li>
+    <li><a href="https://12factor.net/logs">The Twelve-Factor App — Logs</a> — why an app writes to stdout and never manages its own log files.</li>
+    <li><a href="https://postmortems.pagerduty.com/">PagerDuty — Postmortem culture</a> — templates and the blameless-review mechanics.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="18-observability-and-operations">Mark chapter complete</button>
+</footer>

@@ -1,0 +1,756 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 3 · Interaction <span class="dot"></span> <span>Week 8</span></p>
+  <h1>URLs, views &amp; class-based views</h1>
+  <p class="lede">A URL is the part of your application users bookmark, share and paste into issue trackers, so it deserves the same design attention as your database schema. This chapter gives CampusHub stable, readable addresses, then introduces class-based views and pagination — and is honest about the cases where a twelve-line function beats a five-class inheritance chain.</p>
+  <ul class="meta-row">
+    <li>Chapter 08</li>
+    <li>Intermediate</li>
+    <li>110 minutes</li>
+    <li>CampusHub v0.8</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Design a URL hierarchy that stays stable when the underlying model changes, and justify trailing slashes, plural nouns and identifier choice.</li>
+    <li>Use <code>path()</code> converters and <code>re_path()</code> correctly, and explain how Django's resolver matches a request top to bottom.</li>
+    <li>Build URLs with <code>reverse()</code> and <code>{% url %}</code>, introduce a namespace, and diagnose a <code>NoReverseMatch</code> from the error text alone.</li>
+    <li>Add a unique <code>slug</code> to a populated table in three migrations, including a reversible data migration.</li>
+    <li>Convert function views to <code>ListView</code>, <code>DetailView</code>, <code>CreateView</code> and <code>UpdateView</code>, overriding <code>get_queryset</code>, <code>get_context_data</code> and <code>form_valid</code> only where needed.</li>
+    <li>Paginate a list view at a fixed page size and preserve query parameters across pages.</li>
+    <li>Decide, with reasons, whether a given endpoint should be a function view or a class-based view.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>CampusHub v0.7 is running: courses can be created through <code>CourseForm</code> and enrolled in with capacity checks.</li>
+    <li>Your <code>catalog</code> app has models, an admin registration and at least four seeded courses.</li>
+    <li>You have read <a href="#/c/05-querysets-in-depth">Chapter 05</a> on <code>select_related</code> and <code>annotate</code>; this chapter uses both without re-explaining them.</li>
+  </ul>
+</section>
+
+<h2>A URL is an interface</h2>
+
+<p>Users do not see your models, your views or your database. They see URLs, and they treat them as promises. Someone bookmarks <code>/courses/cs101-fall-2026/</code>, a teaching assistant pastes it into a syllabus, a monitoring check polls it every minute. When you rename that route because your <code>Course</code> model gained a term column, you break all three. That is why URL design is a design activity, not a by-product of your view functions.</p>
+
+<p>Five rules carry most of the weight:</p>
+
+<table>
+  <thead>
+    <tr><th>Rule</th><th>Good</th><th>Bad</th><th>Why</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Nouns, not verbs</td><td><code>/courses/</code></td><td><code>/getCourses/</code></td><td>The HTTP method already carries the verb.</td></tr>
+    <tr><td>Hierarchy matches ownership</td><td><code>/courses/cs101-fall-2026/enroll/</code></td><td><code>/enroll?course=7</code></td><td>Deleting the parent should invalidate the child.</td></tr>
+    <tr><td>Plural collections</td><td><code>/departments/CS/</code></td><td><code>/department/CS/</code></td><td>A collection contains many; the singular reads as a bug.</td></tr>
+    <tr><td>Stable identifiers</td><td><code>cs101-fall-2026</code></td><td><code>17</code></td><td>Autoincrement IDs leak volume and break across environments.</td></tr>
+    <tr><td>One spelling per resource</td><td><code>/courses/</code></td><td>both <code>/courses</code> and <code>/courses/</code></td><td>Two URLs for one page splits caches, links and analytics.</td></tr>
+  </tbody>
+</table>
+
+<p>Trailing slashes are a convention, not a law, but pick one and keep it. Django's default is <code>CommonMiddleware</code> with <code>APPEND_SLASH = True</code>: if no pattern matches <code>/courses</code> and <code>/courses/</code> does, the middleware answers with a 301 redirect to the slashed form. That is convenient for GET and dangerous for POST, because a redirect turns a POST body into a dropped request.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p><code>RuntimeError: You called this URL via POST, but the URL doesn't end in a slash and you have APPEND_SLASH set.</code> Your form posted to <code>/courses/new</code> while the pattern is <code>courses/new/</code>. Django refuses to redirect a POST because it cannot preserve the body. Fix the <code>action</code> attribute — in a template, that means <code>{% url %}</code>, never a typed path.</p>
+</div>
+
+<h2>path(), converters, and the resolver</h2>
+
+<p>A URLconf is an ordered list. Django tries each pattern from top to bottom and stops at the first match, then calls the view with the captured segments as keyword arguments. Order is behaviour, which is why <code>courses/new/</code> must be declared before <code>courses/&lt;slug:slug&gt;/</code>: once the slug pattern runs, "new" is a perfectly valid slug and your create page renders as a 404 detail lookup.</p>
+
+<p><code>path()</code> captures <strong>typed segments</strong>. The converter is not decoration; it constrains what can match, which changes both correctness and error messages.</p>
+
+<table>
+  <thead>
+    <tr><th>Converter</th><th>Matches</th><th>Captured type</th><th>Use for</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>str</code></td><td>Any non-empty text without <code>/</code></td><td><code>str</code></td><td>Slugs, short codes</td></tr>
+    <tr><td><code>int</code></td><td>Zero or more digits</td><td><code>int</code></td><td>Primary keys, page numbers</td></tr>
+    <tr><td><code>slug</code></td><td>Letters, digits, hyphens, underscores</td><td><code>str</code></td><td>Human-readable identifiers</td></tr>
+    <tr><td><code>uuid</code></td><td>Canonical UUID text</td><td><code>uuid.UUID</code></td><td>Public, non-enumerable identifiers</td></tr>
+    <tr><td><code>path</code></td><td>Anything including <code>/</code></td><td><code>str</code></td><td>File paths in a catch-all</td></tr>
+  </tbody>
+</table>
+
+<p>When a real URL scheme cannot be expressed with a converter, drop to a regular expression with <code>re_path()</code>. CampusHub does not need it, but you will meet legacy routes like <code>/archive/2026/fall/</code> in every job:</p>
+
+<div class="code" data-file="catalog/urls.py (legacy example, not added to CampusHub)" data-lang="python">
+<pre><code class="language-python">from django.urls import re_path
+
+from . import views
+
+urlpatterns = [
+    re_path(r"^archive/(?P&lt;year&gt;[0-9]{4})/(?P&lt;term&gt;[a-z]{2,8})/$", views.archive, name="archive"),
+]
+</code></pre>
+</div>
+
+<figure class="figure">
+<pre class="diagram">GET /courses/cs101-fall-2026/
+        │
+        ▼
+campus_hub/urls.py
+  path("courses/", include("catalog.urls"))
+        │   strips the matched prefix, passes "cs101-fall-2026/"
+        ▼
+catalog/urls.py            app_name = "catalog"
+  path("",            CourseListView.as_view(),   name="course_list")
+  path("new/",        CourseCreateView.as_view(), name="course_create")
+  path("&lt;slug:slug&gt;/", CourseDetailView.as_view(), name="course_detail")
+        │
+        ▼
+CourseDetailView  ←  kwargs={"slug": "cs101-fall-2026"}</pre>
+  <figcaption><b>Figure 1.</b> <code>include()</code> does not concatenate strings: it hands the remainder of the path to a second resolver, and the <code>app_name</code> becomes the namespace prefix.</figcaption>
+</figure>
+
+<h2>Names and namespaces: stop typing URLs</h2>
+
+<p>Hard-coded URLs rot. You rename a route, and every template, redirect and test that typed the old path keeps working until the day it 404s in production. Django's answer is to give every pattern a <strong>name</strong> and resolve it backwards at render time.</p>
+
+<div class="code" data-file="catalog/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import path
+
+from . import views
+
+app_name = "catalog"
+
+urlpatterns = [
+    path("", views.CourseListView.as_view(), name="course_list"),
+    path("new/", views.CourseCreateView.as_view(), name="course_create"),
+    path("&lt;slug:slug&gt;/", views.CourseDetailView.as_view(), name="course_detail"),
+    path("&lt;slug:slug&gt;/edit/", views.CourseUpdateView.as_view(), name="course_update"),
+    path("&lt;slug:slug&gt;/enroll/", views.enroll, name="enroll"),
+]
+</code></pre>
+</div>
+
+<p>With <code>app_name = "catalog"</code>, the name is qualified automatically when the module is included. In Python you call <code>reverse()</code>; in templates you write <code>{% url %}</code>:</p>
+
+<div class="code" data-file="Usage" data-lang="python">
+<pre><code class="language-python">from django.urls import reverse
+
+reverse("catalog:course_list")                                   # "/courses/"
+reverse("catalog:course_detail", kwargs={"slug": "cs101-fall-2026"})
+# "/courses/cs101-fall-2026/"
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/templates/catalog/course_list.html (excerpt)" data-lang="html">
+<pre><code class="language-html">&lt;a href="{% url 'catalog:course_detail' course.slug %}"&gt;{{ course.code }}&lt;/a&gt;
+&lt;form method="post" action="{% url 'catalog:enroll' course.slug %}"&gt;
+  {% csrf_token %}
+  &lt;button type="submit"&gt;Enrol&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+</div>
+
+<p>Namespacing matters the moment you install a second app that also has a <code>course_list</code> — or, as in Chapter 9, a second app with its own <code>login</code>. Without <code>app_name</code>, <code>{% url 'course_detail' %}</code> becomes a global namespace shared by every app in the project, and the first collision is a silent, wrong link.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">NoReverseMatch is a signature mismatch</p>
+  <p><code>NoReverseMatch: Reverse for 'course_detail' with arguments '(1,)' not found. 1 pattern(s) tried: ['courses/\\&lt;slug:slug\\&gt;/\\Z']</code>. The view now takes a slug, but something still passes a primary key. The error is not "the URL is missing" — it is "no pattern can be built from these arguments". Read the pattern in the message: it tells you exactly which keyword or positional argument it wants.</p>
+</div>
+
+<h2>Slugs: readable identifiers that survive edits</h2>
+
+<p>CampusHub currently addresses courses by primary key: <code>/courses/17/</code>. That URL tells a user nothing, invites sequential scraping, and changes meaning when you restore a database into a different environment. A <strong>slug</strong> is a URL-safe rendering of a human identifier: <code>CS101</code> in <code>Fall 2026</code> becomes <code>cs101-fall-2026</code>.</p>
+
+<p>The hard part is not generating the string. The hard part is adding a <em>unique, non-nullable</em> column to a table that already has rows. You cannot add it in one migration: SQLite and PostgreSQL both need a value for every existing row, and a unique index cannot be built while the values are still empty. The three-step pattern is the standard answer and you will use it for the rest of your career.</p>
+
+<div class="codewalk">
+  <p class="codewalk__title">Guided walkthrough</p>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">1</span> Add the column as nullable</p>
+    <p>Change the model first, then generate the migration. <code>null=True</code> is temporary scaffolding; it exists so the <code>ALTER TABLE</code> can succeed on a populated table.</p>
+    <div class="code" data-file="catalog/models.py (Course, step 1)" data-lang="python">
+<pre><code class="language-python">slug = models.SlugField(max_length=140, null=True, blank=True)
+</code></pre>
+    </div>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --name course_slug
+# catalog/migrations/0004_course_slug.py
+python manage.py migrate
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">2</span> Backfill with a data migration</p>
+    <p><code>makemigrations --empty</code> creates a file with no operations. You write <code>RunPython</code>. Data migrations use the <em>historical</em> model from <code>apps.get_model</code>, never a direct import of <code>Course</code>: the point of a migration is that it keeps working after the model changes again.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --empty --name backfill_course_slugs
+</code></pre>
+    </div>
+    <div class="code" data-file="catalog/migrations/0005_backfill_course_slugs.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+from django.utils.text import slugify
+
+
+def backfill_slugs(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    for course in Course.objects.select_related("term").order_by("pk"):
+        base = slugify(f"{course.code}-{course.term.code}")
+        slug = base
+        suffix = 2
+        while Course.objects.filter(slug=slug).exclude(pk=course.pk).exists():
+            slug = f"{base}-{suffix}"
+            suffix += 1
+        course.slug = slug
+        course.save(update_fields=["slug"])
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0004_course_slug")]
+
+    operations = [
+        migrations.RunPython(backfill_slugs, reverse_code=migrations.RunPython.noop),
+    ]
+</code></pre>
+    </div>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py migrate
+python manage.py shell -c "from catalog.models import Course; print(list(Course.objects.values_list('code', 'slug')))"
+# [('CS101', 'cs101-fall-2026'), ('CS231', 'cs231-fall-2026'), ...]
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">3</span> Tighten the constraint</p>
+    <p>Only now is every row populated, so the unique index can be built and the column can become non-null. If a duplicate slipped through, this migration fails loudly rather than letting two courses share a URL.</p>
+    <div class="code" data-file="catalog/models.py (Course, final field)" data-lang="python">
+<pre><code class="language-python">slug = models.SlugField(max_length=140, unique=True, blank=True)
+</code></pre>
+    </div>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --name course_slug_unique
+# catalog/migrations/0006_course_slug_unique.py -> AlterField(... unique=True)
+python manage.py migrate
+</code></pre>
+    </div>
+  </div>
+</div>
+
+<p>New courses still need a slug, and the create form does not ask for one. Generate it in <code>save()</code>, where every write path — form, admin, shell, fixture — passes through the same code.</p>
+
+<div class="code" data-file="catalog/models.py (Course, complete class)" data-lang="python">
+<pre><code class="language-python">from django.db import models
+from django.urls import reverse
+from django.utils.text import slugify
+
+
+class Course(models.Model):
+    term = models.ForeignKey(Term, on_delete=models.PROTECT, related_name="courses")
+    department = models.ForeignKey(Department, on_delete=models.PROTECT, related_name="courses")
+    code = models.CharField(max_length=12)
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    credits = models.PositiveSmallIntegerField(default=3)
+    capacity = models.PositiveSmallIntegerField(default=30)
+    is_published = models.BooleanField(default=False)
+    slug = models.SlugField(max_length=140, unique=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["code"]
+        constraints = [
+            models.UniqueConstraint(fields=["term", "code"], name="unique_course_per_term"),
+        ]
+
+    def __str__(self) -&gt; str:
+        return f"{self.code} · {self.title}"
+
+    def get_absolute_url(self) -&gt; str:
+        return reverse("catalog:course_detail", kwargs={"slug": self.slug})
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = self._unique_slug()
+        super().save(*args, **kwargs)
+
+    def _unique_slug(self) -&gt; str:
+        base = slugify(f"{self.code}-{self.term.code}")
+        slug = base
+        suffix = 2
+        while Course.objects.filter(slug=slug).exists():
+            slug = f"{base}-{suffix}"
+            suffix += 1
+        return slug
+</code></pre>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Two creates at the same instant</p>
+  <p><code>_unique_slug()</code> checks, then inserts. Two workers can both see a free slug and both insert; the database's unique index rejects the second with <code>IntegrityError</code>. That is the correct outcome — a constraint caught a race — but the user sees a 500 unless you catch it. Wrapping <code>save()</code> in a retry loop (three attempts, regenerate the slug each time) turns it into a non-event. Chapter 12 revisits this as a general pattern: prefer a database constraint plus a retry over a check that can be outrun.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Write the data migration that would rename every existing slug from <code>cs101-fall-2026</code> to <code>fall-2026-cs101</code>, keeping uniqueness. You do not have to run it.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>The order of operations is the lesson: compute every new value first into a dictionary keyed by primary key, then apply them in a second pass. Updating row by row while checking the database can collide with a row you have not renamed yet — <code>a-b</code> becoming <code>b-a</code> and <code>b-a</code> becoming <code>a-b</code> deadlocks on the unique index.</p>
+    <div class="code" data-file="catalog/migrations/0007_reorder_slugs.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+from django.utils.text import slugify
+
+
+def reorder_slugs(apps, schema_editor):
+    Course = apps.get_model("catalog", "Course")
+    pending = {}
+    for course in Course.objects.select_related("term").order_by("pk"):
+        base = slugify(f"{course.term.code}-{course.code}")
+        slug, suffix = base, 2
+        while slug in pending.values():
+            slug = f"{base}-{suffix}"
+            suffix += 1
+        pending[course.pk] = slug
+    for pk, slug in pending.items():
+        Course.objects.filter(pk=pk).update(slug=slug)
+
+
+class Migration(migrations.Migration):
+    dependencies = [("catalog", "0006_course_slug_unique")]
+
+    operations = [
+        migrations.RunPython(reorder_slugs, reverse_code=migrations.RunPython.noop),
+    ]
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<h2>Function views: keep them where they earn their keep</h2>
+
+<p>Every view in CampusHub so far is a function, and that was the right call. A function view makes the entire control flow visible in one screen: read the request, query, branch, render.</p>
+
+<div class="code" data-file="catalog/views.py (the enrolment endpoint, unchanged)" data-lang="python">
+<pre><code class="language-python">from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.shortcuts import get_object_or_404, redirect
+from django.views.decorators.http import require_POST
+
+from .models import Course, Enrollment
+
+
+@login_required
+@require_POST
+def enroll(request, slug):
+    course = get_object_or_404(Course, slug=slug, is_published=True)
+    enrollment, created = Enrollment.objects.get_or_create(
+        student=request.user,
+        course=course,
+        defaults={"status": "enrolled"},
+    )
+    if created:
+        messages.success(request, f"You are enrolled in {course.code}.")
+    else:
+        messages.info(request, f"You already have a record for {course.code}.")
+    return redirect(course)
+</code></pre>
+</div>
+
+<p>Three things in that function are worth naming. <code>require_POST</code> is part of the contract: enrolment is a state change, and a GET that mutates data will eventually be triggered by a crawler or a browser prefetch. <code>get_object_or_404</code> converts an absent row into a 404 instead of a 500. And <code>redirect(course)</code> works only because you just defined <code>get_absolute_url()</code> — Django's shortcut accepts any object that knows its own URL.</p>
+
+<h2>Class-based views: dispatch, as_view, and the MRO</h2>
+
+<p>A class-based view is a function view decomposed into named hooks. That is the whole idea, and it is worth internalising before touching the API: <code>as_view()</code> returns a function that instantiates the class per request and calls <code>dispatch()</code>, which looks at <code>request.method</code> and routes to <code>get()</code>, <code>post()</code>, <code>put()</code> and so on. Everything else is a hook with a default implementation you may override.</p>
+
+<figure class="figure">
+<pre class="diagram">CourseDetailView.as_view()          # returns a function for the URLconf
+        │
+        ▼  one instance per request
+View.dispatch(request, *args, **kwargs)
+        │
+        ├── method == "GET"  ─▶ self.get()  ─▶ self.get_queryset()
+        │                                    ─▶ self.get_context_data()
+        │                                    ─▶ self.render_to_response()
+        └── method == "POST" ─▶ self.post() ─▶ self.get_form()
+                                             ─▶ self.form_valid() | self.form_invalid()</pre>
+  <figcaption><b>Figure 2.</b> The instance is discarded after the response. Never store per-request state on <code>self</code> outside a single hook chain — two concurrent requests share the class, not the instance.</figcaption>
+</figure>
+
+<p>Four generic views cover almost every CRUD page you will write.</p>
+
+<div class="code" data-file="catalog/views.py (imports and list view)" data-lang="python">
+<pre><code class="language-python">from django.db.models import Count, Q
+from django.views.generic import CreateView, DetailView, ListView, UpdateView
+
+from .models import Course, Department, Enrollment
+
+
+class CourseListView(ListView):
+    model = Course
+    template_name = "catalog/course_list.html"
+    context_object_name = "courses"
+    paginate_by = 12
+
+    def get_queryset(self):
+        queryset = (
+            Course.objects.filter(is_published=True)
+            .select_related("term", "department")
+            .annotate(
+                enrolled_count=Count(
+                    "enrollments", filter=Q(enrollments__status="enrolled")
+                )
+            )
+        )
+        query = self.request.GET.get("q", "").strip()
+        if query:
+            queryset = queryset.filter(
+                Q(title__icontains=query) | Q(code__icontains=query)
+            )
+        department = self.request.GET.get("department", "").strip()
+        if department:
+            queryset = queryset.filter(department__code=department)
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["departments"] = Department.objects.all()
+        context["query"] = self.request.GET.get("q", "")
+        return context
+</code></pre>
+</div>
+
+<p><code>get_queryset()</code> is the override that matters. Everything else — ordering, joins, filters, annotations — belongs there because it is the only place that is guaranteed to run before both rendering and pagination. Putting a <code>.filter()</code> after <code>super().get_context_data()</code> paginates the unfiltered set, which produces pages with the right count and the wrong rows.</p>
+
+<div class="code" data-file="catalog/views.py (detail view)" data-lang="python">
+<pre><code class="language-python">class CourseDetailView(DetailView):
+    model = Course
+    template_name = "catalog/course_detail.html"
+    context_object_name = "course"
+
+    def get_queryset(self):
+        return (
+            Course.objects.select_related("term", "department")
+            .prefetch_related("enrollments")
+        )
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        course = self.object
+        seats_taken = course.enrollments.filter(status="enrolled").count()
+        context["seats_taken"] = seats_taken
+        context["seats_left"] = max(course.capacity - seats_taken, 0)
+        if self.request.user.is_authenticated:
+            context["my_enrollment"] = course.enrollments.filter(
+                student=self.request.user
+            ).first()
+        return context
+</code></pre>
+</div>
+
+<p><code>DetailView</code> looks up the object with <code>get_object_or_404</code> semantics: a missing slug is a 404, never a 500. The lookup key comes from the URL keyword argument matching the model field — <code>&lt;slug:slug&gt;</code> maps to <code>Course.slug</code> automatically. If you use <code>&lt;str:code&gt;</code> instead, Django tries <code>Course.code</code>, which is not unique across terms, and raises <code>MultipleObjectsReturned</code>.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why <code>get_queryset</code> and not <code>queryset = …</code></p>
+  <p>The class attribute <code>queryset = Course.objects.all()</code> is evaluated once, at import time. A module-level QuerySet is cached after its first evaluation, so every request would see the rows from the first request — a classic Django bug that survives tests because the test database rarely changes underneath it. <code>get_queryset()</code> is called per request, which is why filters, <code>request.user</code> scoping and annotations belong there. Rule: class attribute for static configuration, method for anything that reads the request.</p>
+</div>
+
+<p><code>CreateView</code> and <code>UpdateView</code> share one form template. The difference is that <code>UpdateView</code> fetches an existing object and passes it to the form; <code>CreateView</code> passes <code>None</code>. Both redirect to <code>get_success_url()</code>, which defaults to <code>get_absolute_url()</code> when the model defines one.</p>
+
+<div class="code" data-file="catalog/views.py (create and update)" data-lang="python">
+<pre><code class="language-python">from django.contrib import messages
+from django.contrib.auth.mixins import LoginRequiredMixin
+
+from .forms import CourseForm
+
+
+class CourseCreateView(LoginRequiredMixin, CreateView):
+    model = Course
+    form_class = CourseForm
+    template_name = "catalog/course_form.html"
+
+    def form_valid(self, form):
+        messages.success(self.request, "Course created.")
+        return super().form_valid(form)
+
+
+class CourseUpdateView(LoginRequiredMixin, UpdateView):
+    model = Course
+    form_class = CourseForm
+    template_name = "catalog/course_form.html"
+
+    def form_valid(self, form):
+        messages.success(self.request, "Course updated.")
+        return super().form_valid(form)
+</code></pre>
+</div>
+
+<div class="callout callout--warn">
+  <p class="callout__title">This is intentionally unfinished</p>
+  <p><code>CourseUpdateView</code> lets <em>any</em> signed-in user edit <em>any</em> course. That is an object-level authorization hole, and it is exactly the bug Chapter 12 will hunt for. Chapter 9 closes it twice over: a role check that only lecturers reach the view, and a queryset scoped to courses the lecturer owns. Do not ship a real application in this state.</p>
+</div>
+
+<p>Mixins are how behaviour is composed. <code>LoginRequiredMixin</code> must come before the view class in the inheritance list, because Python resolves <code>dispatch()</code> left to right and the mixin needs to intercept the request before the generic view builds a response.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The mixin in the wrong position</p>
+  <p><code>class CourseCreateView(CreateView, LoginRequiredMixin):</code> looks harmless and does nothing. <code>CreateView</code> inherits <code>View.dispatch</code>, which calls <code>self.get()</code> directly, so the mixin's <code>dispatch</code> is never reached — anonymous users get the form. Python's method resolution order is the rule: mixins first, concrete view last, always.</p>
+</div>
+
+<h2>Pagination without lying to the user</h2>
+
+<p>A list view that returns every row works until the catalogue has four thousand courses, at which point the page is slow, the database does more work than the user asked for, and the browser renders a wall of text nobody scrolls. Pagination is not a performance feature bolted on at the end; it is part of the page contract.</p>
+
+<p><code>paginate_by = 12</code> makes <code>ListView</code> slice the queryset using <code>?page=N</code> and add three names to the context: <code>paginator</code>, <code>page_obj</code> and <code>is_paginated</code>. The slice is a <code>LIMIT</code>/<code>OFFSET</code>, so the database never materialises the full table.</p>
+
+<div class="code" data-file="catalog/templates/catalog/course_list.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}Courses · CampusHub{% endblock %}
+
+{% block content %}
+&lt;h1&gt;Course catalogue&lt;/h1&gt;
+
+&lt;form method="get" action="{% url 'catalog:course_list' %}"&gt;
+  &lt;input type="search" name="q" value="{{ query }}" placeholder="Code or title"&gt;
+  &lt;select name="department"&gt;
+    &lt;option value=""&gt;All departments&lt;/option&gt;
+    {% for department in departments %}
+      &lt;option value="{{ department.code }}"
+        {% if request.GET.department == department.code %}selected{% endif %}&gt;
+        {{ department.code }} — {{ department.name }}
+      &lt;/option&gt;
+    {% endfor %}
+  &lt;/select&gt;
+  &lt;button type="submit"&gt;Filter&lt;/button&gt;
+&lt;/form&gt;
+
+{% if courses %}
+  &lt;ul&gt;
+    {% for course in courses %}
+      &lt;li&gt;
+        &lt;a href="{{ course.get_absolute_url }}"&gt;{{ course.code }} · {{ course.title }}&lt;/a&gt;
+        &lt;span&gt;{{ course.term.name }}&lt;/span&gt;
+        &lt;span&gt;{{ course.enrolled_count }} / {{ course.capacity }} seats&lt;/span&gt;
+      &lt;/li&gt;
+    {% endfor %}
+  &lt;/ul&gt;
+{% else %}
+  &lt;p&gt;No courses match that search.&lt;/p&gt;
+{% endif %}
+
+{% if is_paginated %}
+  &lt;nav aria-label="Pagination"&gt;
+    &lt;p&gt;
+      {% if page_obj.has_previous %}
+        &lt;a href="?page={{ page_obj.previous_page_number }}{% if query %}&amp;amp;q={{ query }}{% endif %}"&gt;Previous&lt;/a&gt;
+      {% endif %}
+      Page {{ page_obj.number }} of {{ paginator.num_pages }}
+      {% if page_obj.has_next %}
+        &lt;a href="?page={{ page_obj.next_page_number }}{% if query %}&amp;amp;q={{ query }}{% endif %}"&gt;Next&lt;/a&gt;
+      {% endif %}
+    &lt;/p&gt;
+  &lt;/nav&gt;
+{% endif %}
+{% endblock %}
+</code></pre>
+</div>
+
+<p>Two details make the difference between pagination that works and pagination that loses state. First, the links preserve <code>q</code>; without it, page 2 silently drops the filter and the user sees a different result set with the same heading. Second, the <code>&amp;amp;</code> in the template is correct — in an HTML attribute, a literal <code>&amp;</code> must be escaped, and Django's autoescaping does not know you meant a query separator. Write <code>&amp;amp;</code> in the source; the browser receives <code>&amp;</code>.</p>
+
+<p>An out-of-range page is a 404 by design: Django raises <code>Http404</code> for <code>?page=0</code> or <code>?page=999</code>. That is better than silently clamping, because it stops infinite-scroll clients from looping on a page that never ends.</p>
+
+<h2>When a class-based view is worse</h2>
+
+<p>Class-based views are not an upgrade; they are a trade. You exchange visible control flow for overridable hooks. That trade pays when the page is a standard shape — list, detail, create, update — and the hooks you need have obvious names. It loses when the flow is unusual, because you end up overriding five methods to reproduce a twelve-line function nobody can find.</p>
+
+<table>
+  <thead>
+    <tr><th>Situation</th><th>Use</th><th>Reason</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Standard list/detail/create/update of one model</td><td>CBV</td><td>Pagination, 404 semantics and form handling are already written.</td></tr>
+    <tr><td>Multiple forms on one page</td><td>Function</td><td><code>get_context_data</code> plus two <code>form_valid</code> branches is harder to read than <code>if "course_form" in request.POST</code>.</td></tr>
+    <tr><td>Custom JSON response, no template</td><td>Function</td><td>You override <code>render_to_response</code>, which is the only thing the CBV provided.</td></tr>
+    <tr><td>Behaviour driven by URL plus query plus header</td><td>Function</td><td>Explicit branching beats spreading logic across <code>dispatch</code>, <code>get</code> and <code>get_queryset</code>.</td></tr>
+    <tr><td>Reuse wanted across three near-identical pages</td><td>CBV + mixin</td><td>The mixin is the reusable unit, and it composes cleanly.</td></tr>
+  </tbody>
+</table>
+
+<p>The test I apply: if I cannot name the hook that changes, the view wants to be a function. "I need to send a confirmation email after saving, but only for courses with a lecturer, and only when the request came from the wizard" is not a hook. That is a function with an <code>if</code>.</p>
+
+<section class="quiz" data-quiz="08">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> With <code>app_name = "catalog"</code>, which call builds the detail URL for a course?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>reverse("course_detail", args=[course.slug])</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>reverse("catalog:course_detail", kwargs={"slug": course.slug})</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>reverse("/courses/&lt;slug&gt;/")</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>course.slug.url()</code></button>
+    </div>
+    <p class="quiz__explain">A namespace prefixes the name, and the capture names the keyword. Positional <code>args</code> also works when the order is unambiguous, but kwargs survive a URL pattern that reorders its segments. <code>reverse()</code> takes a route name, never a path.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Which context name does <code>ListView</code> use for the current page when <code>paginate_by</code> is set?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>page</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>objects_page</code></button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>paginator.current</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>page_obj</code></button>
+    </div>
+    <p class="quiz__explain"><code>page_obj</code> is the <code>Page</code> object: <code>number</code>, <code>has_next()</code>, <code>next_page_number()</code>, plus the sliced object list under <code>object_list</code>. <code>paginator</code> is the separate object holding <code>num_pages</code> and <code>count</code>.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why does <code>&lt;slug:slug&gt;</code> reject <code>/courses/CS 101/</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Django lowercases URLs before matching, so uppercase never matches</button>
+      <button type="button" class="quiz__opt" data-opt="b">Slugs must end with a number</button>
+      <button type="button" class="quiz__opt" data-opt="c">The slug converter accepts letters, digits, hyphens and underscores — not spaces or uppercase-only forms</button>
+      <button type="button" class="quiz__opt" data-opt="d">The pattern requires a trailing slash, which is missing</button>
+    </div>
+    <p class="quiz__explain"><code>slug</code> maps to <code>[-a-zA-Z0-9_]+</code>: uppercase is fine, spaces are not. A space arrives percent-encoded as <code>%20</code>, which the resolver does not decode into a match. Generate slugs with <code>slugify()</code> and you never meet this.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Why is the three-migration sequence required when adding a unique slug to a populated table?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Existing rows need a value before a NOT NULL and unique index can be enforced</button>
+      <button type="button" class="quiz__opt" data-opt="b">Django cannot alter a table more than once per migration</button>
+      <button type="button" class="quiz__opt" data-opt="c">Data migrations must always come before schema migrations</button>
+      <button type="button" class="quiz__opt" data-opt="d">SQLite does not support unique indexes</button>
+    </div>
+    <p class="quiz__explain">Adding a non-nullable unique column in one step fails on existing data: there is no default that is unique per row. Nullable column, backfill with <code>RunPython</code>, then tighten — in that order. Reversing the last two migrations inverts the trap.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add <code>?sort=title</code> and <code>?sort=-created_at</code> support to <code>CourseListView.get_queryset()</code>. Allow only an explicit allowlist of orderings and fall back to the default for anything else. Then explain in one sentence why <code>queryset.order_by(request.GET["sort"])</code> is a bug even though it "works".</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Build a <code>TermDetailView</code> at <code>/terms/&lt;slug:slug&gt;/</code> that lists the published courses in one term, paginated at 12. Add a <code>slug</code> to <code>Term</code> using the same three-migration pattern, generate it from <code>name</code>, and link to it from the course list. A term page with zero courses must render an empty state, not a 404.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Implement the course detail page twice: once as the CBV you shipped, once as a function view. Put both in <code>docs/adr-0001-course-detail.md</code> with a short architecture decision record: context, options, decision, consequences. Include the line count and the number of overridden hooks for each. This document is portfolio material — interviewers ask "why did you choose CBVs here?" and a written answer beats a remembered one.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.8</h2>
+  <p class="build__tag">campus_hub → catalog/models.py, catalog/urls.py, catalog/views.py, templates/catalog/*</p>
+
+  <p>This version gives every course a permanent address and replaces the four list/detail/form views with generic views. The enrolment function stays a function on purpose — it is the case where explicit control flow wins.</p>
+
+  <p><strong>Step 1 — the slug migrations.</strong> Follow the walkthrough above exactly: nullable field, <code>makemigrations --name course_slug</code>, <code>--empty --name backfill_course_slugs</code> with the <code>RunPython</code> body, then the unique field and <code>--name course_slug_unique</code>. Verify with the shell one-liner before continuing; if two slugs collide, the unique migration will fail and you will want to know why before it does.</p>
+
+  <p><strong>Step 2 — the Course class.</strong> Replace your existing <code>Course</code> with the complete class shown above. Keep <code>Department</code>, <code>Term</code> and <code>Enrollment</code> untouched. Confirm <code>get_absolute_url</code> points at <code>catalog:course_detail</code>.</p>
+
+  <p><strong>Step 3 — the URLconf.</strong> <code>catalog/urls.py</code> is exactly the file in the "Names and namespaces" section, including <code>app_name</code> and the order <code>new/</code> before <code>&lt;slug:slug&gt;/</code>. The project URLconf becomes:</p>
+
+  <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("courses/", include("catalog.urls")),
+]
+</code></pre>
+  </div>
+
+  <p><strong>Step 4 — the views.</strong> Replace the function views for list, detail, create and update with the four classes above, and keep <code>enroll</code> exactly as it was. Your <code>catalog/views.py</code> should import only what it uses: <code>Count</code>, <code>Q</code>, <code>messages</code>, <code>LoginRequiredMixin</code>, <code>CreateView</code>, <code>DetailView</code>, <code>ListView</code>, <code>UpdateView</code>, the form, and the models.</p>
+
+  <p><strong>Step 5 — the templates.</strong> Replace <code>course_list.html</code> with the paginated version above, including the query-preserving links. Replace <code>course_detail.html</code> with the version below, which uses <code>get_absolute_url</code> everywhere and links the edit page (still unprotected until Chapter 9):</p>
+
+  <div class="code" data-file="catalog/templates/catalog/course_detail.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}{{ course.code }} · CampusHub{% endblock %}
+
+{% block content %}
+&lt;p&gt;{{ course.department.code }} · {{ course.term.name }}&lt;/p&gt;
+&lt;h1&gt;{{ course.code }} — {{ course.title }}&lt;/h1&gt;
+&lt;p&gt;{{ course.description }}&lt;/p&gt;
+
+&lt;dl&gt;
+  &lt;dt&gt;Credits&lt;/dt&gt;&lt;dd&gt;{{ course.credits }}&lt;/dd&gt;
+  &lt;dt&gt;Seats&lt;/dt&gt;&lt;dd&gt;{{ seats_taken }} enrolled, {{ seats_left }} left&lt;/dd&gt;
+&lt;/dl&gt;
+
+{% if user.is_authenticated %}
+  {% if my_enrollment %}
+    &lt;p&gt;You have a {{ my_enrollment.get_status_display|lower }} record for this course.&lt;/p&gt;
+  {% else %}
+    &lt;form method="post" action="{% url 'catalog:enroll' course.slug %}"&gt;
+      {% csrf_token %}
+      &lt;button type="submit"&gt;Enrol&lt;/button&gt;
+    &lt;/form&gt;
+  {% endif %}
+{% else %}
+  &lt;p&gt;Sign in to enrol.&lt;/p&gt;
+{% endif %}
+
+&lt;p&gt;&lt;a href="{% url 'catalog:course_update' course.slug %}"&gt;Edit this course&lt;/a&gt;&lt;/p&gt;
+&lt;p&gt;&lt;a href="{% url 'catalog:course_list' %}"&gt;Back to the catalogue&lt;/a&gt;&lt;/p&gt;
+{% endblock %}
+</code></pre>
+  </div>
+
+  <p><code>course_form.html</code> is unchanged from Chapter 7 except for the heading logic; it already posts to the current URL, which is what both <code>CreateView</code> and <code>UpdateView</code> expect.</p>
+
+  <p><strong>Step 6 — verify.</strong> Seed enough rows to paginate, then check each behaviour with <code>curl</code> before you open the browser:</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py shell -c "
+from catalog.models import Course
+Course.objects.update(is_published=True)
+print(Course.objects.count(), 'published courses')
+"
+
+python manage.py runserver
+# in a second terminal:
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/courses/            # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8000/courses/?page=2'    # 200 if >12 courses
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8000/courses/?page=99'   # 404
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/courses/cs101-fall-2026/   # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8000/courses/CS%20101/'  # 404: a space is not a slug character
+</code></pre>
+  </div>
+
+  <p>If you have fewer than 13 published courses, create them in the shell with a loop over <code>Department</code> and <code>Term</code>; the pagination controls only appear when <code>is_paginated</code> is true, and an untested "next" link is the most common defect in this chapter.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">git add -A
+git commit -m "ch08: slugs, catalog namespace, CBVs and pagination"
+</code></pre>
+  </div>
+
+  <p><strong>Definition of done:</strong> every course has a readable slug; the catalogue paginates at 12 and keeps the search term across pages; detail pages are reachable only through <code>get_absolute_url</code>; <code>reverse("catalog:course_list")</code> returns <code>/courses/</code>; no template contains a hand-written path.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/http/urls/">Django docs — URL dispatcher</a> — the definitive reference for converters, <code>include()</code> and namespaces.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/class-based-views/">Django docs — Class-based views</a> — read the "Introduction to class-based views" page before the generic view pages; it explains <code>as_view()</code> properly.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/pagination/">Django docs — Pagination</a> — the <code>Paginator</code> API underneath <code>paginate_by</code>.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/howto/writing-migrations/">Django docs — Writing migrations</a> — data migrations, dependencies and the three-step pattern.</li>
+    <li><a href="https://www.django-rest-framework.org/">Django REST framework</a> — skim the viewsets page now; Chapter 14 builds on the same dispatch idea.</li>
+    <li><a href="https://developer.mozilla.org/en-US/docs/Glossary/Slug">MDN — Slug</a> — a two-paragraph definition worth being able to give in an interview.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="08-urls-views-and-class-based-views">Mark chapter complete</button>
+</footer>

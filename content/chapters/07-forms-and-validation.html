@@ -1,0 +1,600 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 3 · Interaction <span class="dot"></span> <span>Week 7</span></p>
+  <h1>Forms &amp; validation</h1>
+  <p class="lede">Every input is hostile until proven otherwise, and every error message is part of your interface. This chapter builds CampusHub's create-course page and enrolment endpoint on top of a validation pipeline that is correct at four different layers — then explains what an attacker controls when a form submits.</p>
+  <ul class="meta-row">
+    <li>Chapter 07</li>
+    <li>Intermediate</li>
+    <li>115 minutes</li>
+    <li>CampusHub v0.7</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Place a validation rule at the browser, form, model or database layer and justify the choice.</li>
+    <li>Explain the difference between a bound and an unbound form, and trace what <code>is_valid()</code> does to <code>cleaned_data</code>.</li>
+    <li>Write a <code>ModelForm</code> with field-level and cross-field validation that reports errors next to the input that caused them.</li>
+    <li>Explain the CSRF attack, what the token protects, and why <code>csrf_exempt</code> is almost always wrong.</li>
+    <li>Implement post/redirect/get with the messages framework so a refresh never re-submits a form.</li>
+    <li>Choose between a form, a formset and a service function for a given write path.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 06 complete: CampusHub v0.6 with <code>Enrollment</code>, constraints, <code>catalog/services.py</code> and the demo-students command.</li>
+    <li>A superuser you can sign in with. You will use <code>/admin/login/</code> until Chapter 9 builds a real login page.</li>
+    <li>No new packages. <code>django.contrib.messages</code> is already installed by <code>startproject</code>.</li>
+  </ul>
+</section>
+
+<h2>Four places a rule can live</h2>
+
+<p>"Validation" is not one thing. A single rule — the course code must look like <code>CS231</code> — can be enforced in four different places, and each place has a different set of things that can bypass it. Choosing the layer is the design decision; writing the code is the easy part.</p>
+
+<table>
+  <thead>
+    <tr><th>Layer</th><th>What it gives you</th><th>What bypasses it</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Browser (<code>required</code>, <code>type="email"</code>, <code>maxlength</code>)</td><td>Instant feedback, no round trip</td><td><code>curl</code>, disabled JavaScript, devtools, any non-browser client</td></tr>
+    <tr><td>Form (<code>forms.Form</code>, <code>ModelForm</code>)</td><td>Structured input rules with per-field messages</td><td>Any write path that does not use the form: shell scripts, the API, admin actions</td></tr>
+    <tr><td>Model (<code>clean()</code>, validators)</td><td>Invariants expressed once, near the data</td><td><code>save()</code>, <code>update()</code>, <code>bulk_create()</code> — none of them call <code>full_clean()</code></td></tr>
+    <tr><td>Database (constraints)</td><td>A guarantee that survives every client, forever</td><td>Nothing, short of dropping the constraint</td></tr>
+  </tbody>
+</table>
+
+<p>The rule of thumb that follows: <strong>put a rule in the lowest layer that can express it</strong>, then add a friendlier version higher up for the message. The database can say "this pair of columns must be unique"; only the form can say "that course code already exists in this term, try CS231 instead". One is a guarantee, the other is a sentence a student can act on. You need both.</p>
+
+<p>There is a fourth consideration the table hides: some rules cannot live in the database at all. "A student may hold a seat only if fewer than <code>capacity</code> students hold one" needs to count rows in another table. No mainstream database lets a constraint aggregate, so that rule lives in the service function you wrote in Chapter 6 — and the form's job is only to call it and translate the failure into a message.</p>
+
+<h2>The shape of a form submission</h2>
+
+<p>An HTML form is two requests, not one. The first is a <code>GET</code> that returns the empty form. The second is a <code>POST</code> carrying the values. If the server responds to a successful <code>POST</code> with HTML directly, the browser's address bar still points at the <code>POST</code> URL, and pressing refresh re-sends the submission — creating a second course, a second order, a second email. The fix has a name, <strong>post/redirect/get</strong> (PRG): after a successful write, respond with a <code>302</code> to a page that can be safely refreshed.</p>
+
+<figure class="figure">
+<pre class="diagram">GET  /courses/new/                 → 200  empty form
+POST /courses/new/                 → 302  Location: /courses/12/
+GET  /courses/12/                  → 200  detail page + "CS231 created."
+
+Failure path:
+POST /courses/new/  (invalid)      → 200  same form, values kept, errors shown</pre>
+  <figcaption><b>Figure 1.</b> A successful write always ends in a redirect; a failed write always re-renders. The status code is the contract, not a decoration.</figcaption>
+</figure>
+
+<p>Notice the failure path returns <code>200</code>, not <code>400</code>. That is correct for a browser form: the user needs the page back with their input intact. A JSON API would return <code>400</code> with an error body instead — same idea, different contract. Chapter 14 builds that version.</p>
+
+<h2>A form is a validation pipeline</h2>
+
+<p>Start with the smallest useful thing: a plain <code>forms.Form</code>. It has no model behind it, which makes the mechanics visible.</p>
+
+<div class="code" data-file="catalog/forms.py" data-lang="python">
+<pre><code class="language-python">from django import forms
+
+
+class CourseCodeForm(forms.Form):
+    code = forms.CharField(
+        max_length=10,
+        label="Course code",
+        help_text="Letters and digits only, for example CS231.",
+    )
+
+    def clean_code(self):
+        code = self.cleaned_data["code"].strip().upper()
+        if not (code.isalnum() and code[0].isalpha()):
+            raise forms.ValidationError(
+                "A course code starts with letters and contains only letters and digits."
+            )
+        return code
+</code></pre>
+</div>
+
+<p>Now watch what happens in the shell. This is the part most tutorials skip, and it is the part that makes forms predictable.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py shell
+</code></pre>
+</div>
+
+<div class="code" data-file="python shell" data-lang="python">
+<pre><code class="language-python">&gt;&gt;&gt; from catalog.forms import CourseCodeForm
+&gt;&gt;&gt; form = CourseCodeForm()
+&gt;&gt;&gt; form.is_bound
+False
+&gt;&gt;&gt; form.is_valid()
+False
+&gt;&gt;&gt; form.errors
+{}
+
+&gt;&gt;&gt; bound = CourseCodeForm(data={"code": "  cs231 "})
+&gt;&gt;&gt; bound.is_bound
+True
+&gt;&gt;&gt; bound.is_valid()
+True
+&gt;&gt;&gt; bound.cleaned_data
+{'code': 'CS231'}
+
+&gt;&gt;&gt; bad = CourseCodeForm(data={"code": "231"})
+&gt;&gt;&gt; bad.is_valid()
+False
+&gt;&gt;&gt; bad.errors
+{'code': ['A course code starts with letters and contains only letters and digits.']}
+&gt;&gt;&gt; bad.cleaned_data
+{}
+</code></pre>
+</div>
+
+<p>Four facts fall out of that session, and each one explains a bug you would otherwise hit later:</p>
+
+<ul>
+  <li><strong>Unbound means "no data yet".</strong> <code>is_valid()</code> on an unbound form is <code>False</code> with no errors, which is why a view must branch on <code>request.method</code> before calling it. Calling <code>is_valid()</code> on a fresh form and rendering <code>form.errors</code> is how blank error boxes appear.</li>
+  <li><strong>Bound means "data was supplied".</strong> A form is bound if it received a <code>QueryDict</code>, even an empty one. Binding is not validation.</li>
+  <li><strong><code>clean_code()</code> transforms as well as validates.</strong> It returned <code>"CS231"</code>, stripped and uppercased. Validation methods return the value they want stored; returning nothing turns the field into <code>None</code>.</li>
+  <li><strong><code>cleaned_data</code> is all-or-nothing per field.</strong> After a failure, <code>bad.cleaned_data</code> is empty — the pipeline stops at the first error for that field, so downstream code never sees half-validated input.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The pipeline, in order</p>
+  <p><code>is_valid()</code> runs <code>full_clean()</code>, which does five things in sequence: each field's <code>to_python()</code> (string to <code>int</code>, <code>"on"</code> to <code>True</code>), then <code>validate()</code> (required, <code>max_length</code>), then <code>run_validators()</code>, then the form's <code>clean_&lt;field&gt;()</code> methods in field order, then the form's <code>clean()</code>. Any <code>ValidationError</code> raised in a field method attaches to that field; one raised in <code>clean()</code> becomes a non-field error unless you use <code>add_error()</code>. The result is cached: calling <code>is_valid()</code> twice does not re-run validation, which matters if your validator has side effects — it should not.</p>
+</div>
+
+<h2>ModelForms: the same pipeline, wired to a model</h2>
+
+<p>For a create page, a <code>ModelForm</code> saves you from restating every field and gives you model-level validation for free: field types, <code>max_length</code>, <code>choices</code>, and unique constraints all run through the same pipeline. You describe which fields to expose and how they should look; Django does the rest.</p>
+
+<div class="code" data-file="catalog/forms.py (add)" data-lang="python">
+<pre><code class="language-python">from .models import Course
+
+
+class CourseForm(forms.ModelForm):
+    class Meta:
+        model = Course
+        fields = [
+            "term",
+            "department",
+            "code",
+            "title",
+            "description",
+            "credits",
+            "capacity",
+            "is_published",
+        ]
+        widgets = {
+            "description": forms.Textarea(
+                attrs={"rows": 5, "placeholder": "What will students learn?"}
+            ),
+            "code": forms.TextInput(attrs={"placeholder": "CS231", "autocomplete": "off"}),
+            "capacity": forms.NumberInput(attrs={"min": 0, "step": 1}),
+        }
+        help_texts = {
+            "code": "Unique within the term.",
+            "capacity": "Maximum seats. Zero closes enrolment.",
+        }
+
+    def clean_code(self):
+        code = self.cleaned_data["code"].strip().upper()
+        if not (code.isalnum() and code[0].isalpha()):
+            raise forms.ValidationError(
+                "A course code starts with letters and contains only letters and digits."
+            )
+        return code
+
+    def clean(self):
+        cleaned = super().clean()
+        published = cleaned.get("is_published")
+        description = (cleaned.get("description") or "").strip()
+        if published and len(description) &lt; 40:
+            self.add_error(
+                "description",
+                "A published course needs a description of at least 40 characters.",
+            )
+        return cleaned
+</code></pre>
+</div>
+
+<p>Three API details in that class are worth pausing on.</p>
+
+<p><strong><code>fields</code> is mandatory.</strong> Omitting it raises <code>ImproperlyConfigured: Creating a ModelForm without either the 'fields' attribute or the 'exclude' attribute is prohibited</code>. That is a security decision: a form generated from every column would silently expose fields you added later, including ones like <code>is_staff</code>. Listing fields explicitly means a new column is invisible until you decide otherwise.</p>
+
+<p><strong><code>clean()</code> must call <code>super().clean()</code>.</strong> The parent runs field cleaning and populates <code>cleaned_data</code>. Skip it and your cross-field rule sees an empty dictionary — and <code>ModelForm</code> will crash later when it tries to construct the instance.</p>
+
+<p><strong><code>add_error(field, message)</code> beats <code>raise ValidationError</code> for cross-field rules.</strong> A raised error becomes a non-field error at the top of the form, leaving the student to guess which input is wrong. <code>add_error</code> attaches the message to the field, and — importantly — removes that field from <code>cleaned_data</code>, so <code>form.save()</code> cannot proceed with a value you just declared invalid.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p>You add a field to the model, add it to the template, and get <code>KeyError: 'credits'</code> inside a <code>clean()</code> method — or worse, a silently missing value. The cause is using <code>self.cleaned_data["x"]</code> for a field that failed validation earlier and was therefore removed. Cross-field rules must use <code>self.cleaned_data.get("x")</code> and bail out if it is <code>None</code>; field-level rules may index directly, because the pipeline only reaches them when that field is present.</p>
+</div>
+
+<h2>Rendering errors where the user is looking</h2>
+
+<p>Django can render a whole form with <code>{{ form.as_p }}</code> or <code>{{ form.as_div }}</code>. Do that for internal tools and prototypes; write the loop yourself for anything a student will use. The difference is not aesthetic — it is whether the error message is programmatically associated with the input, which is what a screen reader needs and what a sighted user needs when the red text is three fields away.</p>
+
+<div class="code" data-file="catalog/templates/catalog/course_form.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+
+{% block title %}New course · CampusHub{% endblock %}
+
+{% block content %}
+  &lt;h1&gt;New course&lt;/h1&gt;
+
+  &lt;form method="post" novalidate&gt;
+    {% csrf_token %}
+
+    {% if form.non_field_errors %}
+      &lt;div class="form-errors" role="alert"&gt;
+        {% for error in form.non_field_errors %}&lt;p&gt;{{ error }}&lt;/p&gt;{% endfor %}
+      &lt;/div&gt;
+    {% endif %}
+
+    {% for field in form %}
+      &lt;div class="field{% if field.errors %} field--invalid{% endif %}"&gt;
+        &lt;label for="{{ field.id_for_label }}"&gt;
+          {{ field.label }}{% if field.field.required %} &lt;span aria-hidden="true"&gt;*&lt;/span&gt;{% endif %}
+        &lt;/label&gt;
+
+        {{ field }}
+
+        {% if field.help_text %}
+          &lt;p class="field__help" id="{{ field.id_for_label }}_help"&gt;{{ field.help_text }}&lt;/p&gt;
+        {% endif %}
+
+        {% for error in field.errors %}
+          &lt;p class="field__error" role="alert"&gt;{{ error }}&lt;/p&gt;
+        {% endfor %}
+      &lt;/div&gt;
+    {% endfor %}
+
+    &lt;button type="submit" class="btn"&gt;Save course&lt;/button&gt;
+  &lt;/form&gt;
+{% endblock %}
+</code></pre>
+</div>
+
+<p><code>novalidate</code> disables the browser's own constraint checking. In production you might leave it off for a nicer first pass, but while you are learning, it forces every error to come from your server-side rules, which is the code you are actually trying to get right. <code>{{ field.id_for_label }}</code> is the id Django generated, so the <code>for</code> attribute matches without you inventing names.</p>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Keep the values after a failure</p>
+  <p>Re-rendering <code>CourseForm(request.POST)</code> when validation fails automatically keeps what the student typed, because the widget reads from the bound data. That is why the failure path must return the bound form, not a fresh <code>CourseForm()</code>. Losing a 400-word course description because of one invalid field is the fastest way to make a form feel hostile.</p>
+</div>
+
+<h2>CSRF: what the attacker actually controls</h2>
+
+<p>Your enrolment endpoint is <code>POST /courses/3/enroll/</code>. It authenticates the request with a session cookie. Now suppose a student visits <code>evil.example</code>, which contains this markup:</p>
+
+<div class="code" data-file="evil.example/index.html" data-lang="html">
+<pre><code class="language-html">&lt;form action="https://campus.example/courses/3/enroll/" method="post"&gt;
+  &lt;input type="hidden" name="note" value="you have won a prize"&gt;
+  &lt;button&gt;Claim your prize&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+</div>
+
+<p>The attacker cannot read your cookies, and cannot read the response — the <strong>same-origin policy</strong> stops both. But they do not need to read anything. If the browser sends the student's session cookie with that form submission, the request is indistinguishable from a legitimate one: the student is enrolled, and the attacker never learns whether it worked. That is <strong>cross-site request forgery</strong>: the attack is not stealing the session, it is borrowing it.</p>
+
+<p>Django's defence is a token the attacker cannot guess and cannot read. The server sets a random value in a cookie, and <code>{% csrf_token %}</code> renders a hidden input containing a masked version of it. On <code>POST</code>, the CSRF middleware requires that the submitted token matches the cookie, and — for HTTPS requests — that the <code>Origin</code> header names your site. A cross-origin form can send the cookie but cannot read it to produce the matching field, so the request is rejected before your view runs.</p>
+
+<div class="code" data-file="catalog/templates/catalog/course_detail.html (excerpt)" data-lang="html">
+<pre><code class="language-html">&lt;form method="post" action="{% url 'enroll' course.pk %}"&gt;
+  {% csrf_token %}
+  &lt;button type="submit" class="btn"&gt;Enrol in {{ course.code }}&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p>Omit <code>{% csrf_token %}</code> once and you get a full page of HTML with this at the top:</p>
+  <p><code>Forbidden (403)</code><br /><code>CSRF verification failed. Request aborted.</code><br /><code>Reason given for failure: CSRF token missing.</code></p>
+  <p>The view never ran, so there is no traceback and no log line from your code. The reason string is the useful part: <em>CSRF cookie not set</em> means the page that rendered the form never had the cookie (often a cached page or a different domain); <em>CSRF token missing</em> means the hidden input is absent; <em>Origin checking failed</em> means the request came from another scheme or host, which is exactly what the check exists to catch.</p>
+</div>
+
+<p>Two operational details matter later. AJAX requests must send the token in an <code>X-CSRFToken</code> header read from the <code>csrftoken</code> cookie — Chapter 16 wires that for HTMX. And <code>@csrf_exempt</code> is only defensible for endpoints that authenticate by a mechanism the attacker cannot forge, such as a payment provider's signed webhook. "The mobile app calls it" is not a reason: an API should use token authentication, which is not automatically attached by the browser and therefore not forgeable by a third-party page. Chapter 14 builds exactly that.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why the token is masked, and why it rotates</p>
+  <p>The cookie holds a 32-character secret. The form field holds a <em>masked</em> token: the secret XORed with a fresh random string, sent as <code>mask:masked</code>. The middleware unmasks and compares. Masking exists to defeat BREACH-style compression attacks, which can recover a secret from a response body if the same value is repeated predictably across responses. The secret is rotated on login, so a token captured before authentication is useless afterwards. None of this requires you to do anything except remember <code>{% csrf_token %}</code> — but "why can't the attacker just read the cookie?" is a standard interview question, and the answer is that cookies are scoped to the origin: <code>evil.example</code> can cause a request to your domain, but cannot read your domain's cookie, and the token is what makes the request unforgeable.</p>
+</div>
+
+<h2>Post, redirect, get — with a message</h2>
+
+<p>The <strong>messages framework</strong> solves the PRG display problem: you redirect, so the response you send is empty, but you need to tell the user what happened on the next page. Messages are stored in the session (by default) and consumed once by the next render. The middleware and context processor are already configured by <code>startproject</code>; all you add is the template block and the calls.</p>
+
+<div class="code" data-file="templates/base.html (inside main, before the content block)" data-lang="html">
+<pre><code class="language-html">{% if messages %}
+  &lt;ul class="flash" role="status"&gt;
+    {% for message in messages %}
+      &lt;li class="flash__item flash__item--{{ message.tags }}"&gt;{{ message }}&lt;/li&gt;
+    {% endfor %}
+  &lt;/ul&gt;
+{% endif %}
+</code></pre>
+</div>
+
+<p><code>role="status"</code> makes the list a live region, so a screen reader announces "CS231 created" without moving focus. <code>message.tags</code> is <code>success</code>, <code>error</code>, <code>warning</code> or <code>info</code>, which gives you a CSS hook for free. Use <code>messages.error</code> for a rejected action and <code>messages.success</code> only after a write actually committed — a message that says "saved" before the transaction commits is a lie waiting for an exception.</p>
+
+<h2>Wiring the two writes</h2>
+
+<p>Now the views. <code>course_create</code> is a form page; <code>enroll</code> is a POST-only action that delegates to the service from Chapter 6. They have different shapes because they have different jobs, and that difference is worth naming: a <em>form view</em> renders and validates input; an <em>action view</em> performs one state change and redirects.</p>
+
+<div class="code" data-file="catalog/views.py (add)" data-lang="python">
+<pre><code class="language-python">from django.contrib import messages
+from django.contrib.auth.decorators import login_required, permission_required
+from django.db import IntegrityError
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_POST
+
+from .forms import CourseForm
+from .models import Course
+from .services import EnrollmentError, enroll_student
+
+
+@login_required(login_url="/admin/login/")
+@permission_required("catalog.add_course", raise_exception=True)
+def course_create(request):
+    if request.method == "POST":
+        form = CourseForm(request.POST)
+        if form.is_valid():
+            course = form.save()
+            messages.success(request, f"{course.code} created.")
+            return redirect("course_detail", pk=course.pk)
+    else:
+        form = CourseForm()
+
+    return render(request, "catalog/course_form.html", {"form": form})
+
+
+@login_required(login_url="/admin/login/")
+@require_POST
+def enroll(request, pk):
+    course = get_object_or_404(Course, pk=pk, is_published=True)
+    try:
+        enroll_student(student=request.user, course=course)
+    except EnrollmentError as exc:
+        messages.error(request, str(exc))
+    except IntegrityError:
+        messages.error(request, "You are already enrolled in this course.")
+    else:
+        messages.success(request, f"You are enrolled in {course.code}.")
+    return redirect("course_detail", pk=pk)
+</code></pre>
+</div>
+
+<p>Four decisions in <code>enroll</code> are deliberate. <code>@require_POST</code> returns <code>405 Method Not Allowed</code> for a <code>GET</code>, so a link or a crawler cannot change state. <code>get_object_or_404(..., is_published=True)</code> means an unpublished course behaves as if it does not exist, rather than leaking its existence through a 403. The <code>EnrollmentError</code> catch is outside the service's transaction, so the rollback has already happened by the time you translate it into a message. And <code>IntegrityError</code> is caught separately because the unique constraint is the final backstop for two simultaneous requests that both passed the "already enrolled?" check — catching it is not laziness, it is acknowledging that the check and the insert are not atomic with respect to each other unless the service locks.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">Login URL, for now</p>
+  <p><code>login_required(login_url="/admin/login/")</code> exists because CampusHub has no login page until Chapter 9. The admin's login accepts a superuser and sets the same session cookie, which is enough to exercise these views. When Chapter 9 adds <code>accounts:login</code>, delete the <code>login_url</code> argument and set <code>LOGIN_URL = "accounts:login"</code>. Chapter 8 also moves these routes into the <code>catalog</code> namespace, at which point <code>redirect("course_detail", ...)</code> becomes <code>redirect("catalog:course_detail", ...)</code>.</p>
+</div>
+
+<h2>Formsets: many rows, one submit</h2>
+
+<p>A <code>ModelForm</code> edits one row. A <strong>formset</strong> edits a list of rows in one form — a roster, a batch of capacities, a set of line items. Django's <code>inlineformset_factory</code> builds one from a parent and its children:</p>
+
+<div class="code" data-file="catalog/forms.py (add)" data-lang="python">
+<pre><code class="language-python">from django.forms import inlineformset_factory
+
+from .models import Enrollment
+
+EnrollmentFormSet = inlineformset_factory(
+    Course,
+    Enrollment,
+    fields=["student", "status"],
+    extra=0,
+    can_delete=True,
+)
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/views.py (roster editing, sketch)" data-lang="python">
+<pre><code class="language-python">@login_required(login_url="/admin/login/")
+@permission_required("catalog.change_course", raise_exception=True)
+def course_roster(request, pk):
+    course = get_object_or_404(Course, pk=pk)
+    formset = EnrollmentFormSet(instance=course, data=request.POST or None)
+    if request.method == "POST" and formset.is_valid():
+        formset.save()
+        messages.success(request, "Roster updated.")
+        return redirect("course_detail", pk=course.pk)
+    return render(request, "catalog/course_roster.html", {"course": course, "formset": formset})
+</code></pre>
+</div>
+
+<p>Three things about formsets surprise everyone once. The template must render <code>{{ formset.management_form }}</code>; without it the POST is rejected because Django cannot tell how many rows to expect. <code>can_delete=True</code> adds a <code>DELETE</code> checkbox per row, and deleting a row skips the model's <code>delete()</code> override but does run <code>pre_delete</code> signals. And <code>empty_permitted</code> — true by default on extra forms — is why a blank extra row does not raise "this field is required".</p>
+
+<p>Formsets write to the model directly, which is exactly why the roster editor above is an internal tool guarded by a permission, not the student-facing enrolment path. It does not call <code>enroll_student</code>, so it does not check capacity. If a formset ever needs to respect a business rule, the rule has to move into <code>Enrollment.clean()</code> or into a custom <code>BaseInlineFormSet.clean()</code> — and then it runs per row, inside the form, with no row lock. That trade-off is worth understanding before you give the roster form to anyone but staff.</p>
+
+<h2>Where file uploads fit</h2>
+
+<p>File inputs are the one part of a form that needs a different encoding. An HTML form defaults to <code>application/x-www-form-urlencoded</code>, which cannot carry binary data, so a file input silently submits nothing unless the form declares <code>enctype="multipart/form-data"</code>. With it, the uploaded file arrives in <code>request.FILES</code>, and the view must pass both dictionaries to the form: <code>CourseForm(request.POST, request.FILES)</code>.</p>
+
+<p>CampusHub's syllabus PDF belongs on <code>Course.syllabus</code>, and it arrives in Chapter 11 together with the settings that decide where the bytes are stored (<code>MEDIA_ROOT</code> locally, object storage in production) and how they are served. Doing it now would teach the <code>enctype</code> attribute and hide the harder half, so the build below deliberately leaves it out.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Add a cross-field rule to <code>CourseForm</code>: a course with <code>capacity=0</code> may not be published, because publishing it advertises a course nobody can join. The error must appear under <code>capacity</code>, not at the top of the form. Then confirm in the shell that a form with <code>capacity=0</code> and <code>is_published=True</code> is invalid, while the same form unpublished is valid.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Extend <code>clean()</code>. Use <code>.get()</code> for both values so a failed field does not raise <code>KeyError</code>, and <code>add_error</code> so the message lands on the right input.</p>
+    <div class="code" data-file="catalog/forms.py (clean method)" data-lang="python">
+<pre><code class="language-python">def clean(self):
+    cleaned = super().clean()
+    published = cleaned.get("is_published")
+    capacity = cleaned.get("capacity")
+    description = (cleaned.get("description") or "").strip()
+
+    if published and len(description) &lt; 40:
+        self.add_error(
+            "description",
+            "A published course needs a description of at least 40 characters.",
+        )
+
+    if published and capacity == 0:
+        self.add_error(
+            "capacity",
+            "Set a capacity before publishing, or leave the course unpublished.",
+        )
+
+    return cleaned
+</code></pre>
+    </div>
+    <p>Notice that both rules are independent and both can fire in one submission. That is the point of <code>add_error</code> over <code>raise</code>: the student sees every problem at once instead of fixing one, submitting, and discovering the next.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="07">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A colleague runs <code>Course.objects.filter(pk=3).update(capacity=-5)</code>. Which validation layer stops it?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The browser's <code>min="0"</code> attribute</button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>CourseForm.clean_capacity()</code></button>
+      <button type="button" class="quiz__opt" data-opt="c">The <code>CheckConstraint</code> on <code>capacity__gte=0</code></button>
+      <button type="button" class="quiz__opt" data-opt="d"><code>Course.clean()</code></button>
+    </div>
+    <p class="quiz__explain"><code>update()</code> compiles to a single SQL statement and calls no Python validation at all — no form, no <code>clean()</code>, no <code>full_clean()</code>. Only a database constraint survives every write path, which is why Chapter 6 put it there. This is the clearest example of why "validated in the form" is not the same claim as "cannot happen".</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> What does <code>{% csrf_token %}</code> render into the page?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The session cookie, copied into the HTML</button>
+      <button type="button" class="quiz__opt" data-opt="b">A hidden input containing a masked copy of the CSRF secret</button>
+      <button type="button" class="quiz__opt" data-opt="c">A JavaScript snippet that adds a request header</button>
+      <button type="button" class="quiz__opt" data-opt="d">A signature of the form's action URL</button>
+    </div>
+    <p class="quiz__explain">The secret stays in the cookie; the form carries a masked version of it in a hidden field. The attacker's page can send the cookie but cannot read it to produce the matching field, so the middleware rejects the request. Option A would be catastrophic — it would hand the secret to any script on the page.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why does a successful <code>POST</code> to <code>/courses/new/</code> answer with a <code>302</code> instead of the new course's HTML?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">So that refreshing the page repeats a <code>GET</code>, not the write</button>
+      <button type="button" class="quiz__opt" data-opt="b">Because Django cannot render templates after a POST</button>
+      <button type="button" class="quiz__opt" data-opt="c">Because <code>302</code> is required for CSRF to pass</button>
+      <button type="button" class="quiz__opt" data-opt="d">To hide the course ID from the browser</button>
+    </div>
+    <p class="quiz__explain">Post/redirect/get exists because browsers re-send the last request on refresh. If the response to a <code>POST</code> is HTML, refresh re-submits and creates a duplicate. A redirect turns the last request into a <code>GET</code>, which is safe to repeat — and it is what makes the back button behave.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Inside <code>CourseForm.clean()</code> you call <code>self.add_error("capacity", "…")</code>. What is the effect on the rest of the pipeline?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Nothing until the view checks <code>form.errors</code></button>
+      <button type="button" class="quiz__opt" data-opt="b">The form is saved but the field is ignored</button>
+      <button type="button" class="quiz__opt" data-opt="c">It raises immediately and skips the remaining rules</button>
+      <button type="button" class="quiz__opt" data-opt="d">The form becomes invalid, the error attaches to <code>capacity</code>, and that field is removed from <code>cleaned_data</code></button>
+    </div>
+    <p class="quiz__explain"><code>add_error</code> marks the form invalid and attaches the message to the named field, then removes the value from <code>cleaned_data</code> so <code>save()</code> cannot use a value you just rejected. It does not raise, which is why several cross-field rules can report together in one pass.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Open the shell and construct <code>CourseForm</code> by hand. Submit a code of <code>"cs 101"</code>, a negative capacity, and a 10-character description with <code>is_published=True</code>. Print <code>form.errors</code> and predict each message before you run it. Then fix one field at a time and watch the error list shrink.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Add a <code>course_update</code> view and form that refuse to lower <code>capacity</code> below the number of currently enrolled students. The rule needs a query, so it cannot live in <code>clean_capacity()</code> alone — decide whether it belongs in the form (with the instance available) or in a service function, and write one sentence justifying the choice. Reuse <code>course_form.html</code>, and make the page title differ between create and edit.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Build the roster editor with <code>EnrollmentFormSet</code>: render the management form, one row per enrolment with a status select and a delete checkbox, and a submit button. Then write down — in the README — which business rules this page can violate that the student-facing enrolment path cannot, and what you would add to close the gap without breaking the formset's per-row validation model.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.7</h2>
+  <p class="build__tag">campus_hub → catalog/forms.py, catalog/views.py, campus_hub/urls.py, templates/base.html, catalog/templates/catalog/course_form.html</p>
+
+  <p>This version gives CampusHub its first two write paths: staff can create a course through a validated form, and a signed-in user can enrol from the detail page. Both use post/redirect/get, both report failures with messages, and both leave the security to Django's defaults.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Write <code>catalog/forms.py</code></p>
+      <p>Create the file with <code>CourseCodeForm</code> and <code>CourseForm</code> from this chapter. The small form is worth keeping: it is the cleanest possible example when you revisit this in six months.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Add the views and routes</p>
+      <p>Append <code>course_create</code> and <code>enroll</code> to <code>catalog/views.py</code>, then register them. Keep every route you already have — <code>/health/</code> from Chapter 1 stays until Chapter 18 upgrades it. The order here does not matter because <code>&lt;int:pk&gt;</code> cannot match <code>"new"</code>, but keeping static paths above dynamic ones is a habit worth forming.</p>
+      <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import path
+
+from catalog import views
+
+urlpatterns = [
+    path("", views.course_list, name="course_list"),
+    path("courses/new/", views.course_create, name="course_create"),
+    path("courses/&lt;int:pk&gt;/", views.course_detail, name="course_detail"),
+    path("courses/&lt;int:pk&gt;/enroll/", views.enroll, name="enroll"),
+    path("health/", views.health, name="health"),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Render the messages</p>
+      <p>Add the flash block to <code>templates/base.html</code>, inside <code>&lt;main&gt;</code> and above <code>{% block content %}</code>. Then add the enrol form to <code>course_detail.html</code> where the call to action belongs.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Verify the happy path and the two failure paths</p>
+      <p>Sign in at <code>/admin/</code> first — <code>login_required</code> redirects there. Create a course, then submit the same term and code again to see the model's unique constraint surface as a form error. Then enrol twice to see the service's message. Finally confirm a POST without a token is refused.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py runserver
+
+# 1. open http://127.0.0.1:8000/admin/ and sign in as the superuser
+# 2. open http://127.0.0.1:8000/courses/new/
+# 3. submit a valid course, then submit the same code again
+#    expected: "Course with this Term and Code already exists."
+# 4. open the course detail page and press Enrol twice
+#    expected: second press shows "You are already enrolled in this course."
+
+# CSRF is enforced before the view runs:
+curl -s -o /dev/null -w "%{http_code}\n" -X POST \
+  http://127.0.0.1:8000/courses/1/enroll/
+# 403
+
+python manage.py check
+git add -A
+git commit -m "ch07: course create form, enrolment endpoint and flash messages"
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v0.7:</strong> an invalid submission returns the form with values and per-field errors intact; a valid submission redirects and shows a success message; a duplicate course shows a non-field error naming the constraint; a second enrolment shows the service's message rather than a 500; a POST without a CSRF token returns 403. Record in <code>NOTES.md</code> which rule you put in the form, which in the service, and which in the database — one line each.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/forms/">Django docs — Working with forms</a> — the whole lifecycle, including bound vs unbound, in more detail than this chapter.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/forms/validation/">Django docs — Form and field validation</a> — the exact order of the pipeline and where each hook runs.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/forms/modelforms/">Django docs — Creating forms from models</a> — including why <code>fields</code> is required.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/csrf/">Django docs — Cross Site Request Forgery protection</a> — read the "How it works" section once, properly.</li>
+    <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">OWASP — CSRF prevention cheat sheet</a> — the attack from the attacker's side, which is how it finally makes sense.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/forms/formsets/">Django docs — Formsets</a> — the management form and <code>empty_permitted</code>, explained better than any blog post.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="07-forms-and-validation">Mark chapter complete</button>
+</footer>

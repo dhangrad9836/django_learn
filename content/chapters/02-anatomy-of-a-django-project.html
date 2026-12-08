@@ -1,0 +1,646 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 1 · Foundations <span class="dot"></span> <span>Week 2</span></p>
+  <h1>Anatomy of a Django project</h1>
+  <p class="lede">You have one file with two views and no idea where the next forty should go. This chapter opens the generated project, explains every file Django wrote for you, and turns the single-file demo into a project with an application boundary you can keep adding to.</p>
+  <ul class="meta-row">
+    <li>Chapter 02</li>
+    <li>Beginner</li>
+    <li>95 minutes</li>
+    <li>CampusHub v0.2</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Explain the difference between a Django <em>project</em> and an <em>application</em>, and decide when a new app is justified.</li>
+    <li>Name the purpose of every file <code>startproject</code> and <code>startapp</code> generate, including <code>apps.py</code> and <code>wsgi.py</code>.</li>
+    <li>Trace a request from the socket through middleware, the URL resolver and a view, back out to the client.</li>
+    <li>Write function views that return <code>HttpResponse</code> or <code>JsonResponse</code> with a deliberate status code.</li>
+    <li>Connect an app's own URLconf to the project URLconf with <code>include()</code>, and name routes so templates can reverse them.</li>
+    <li>Diagnose <code>ModuleNotFoundError</code> and <code>DisallowedHost</code> from the traceback rather than by guessing.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 01 complete: <code>campus-hub</code> exists, the virtual environment activates, and <code>/</code> plus <code>/health/</code> respond under <code>runserver</code>.</li>
+    <li>One commit in the repository (CampusHub v0.1). Check with <code>git log --oneline</code>.</li>
+    <li>Server stopped before you start editing. Django reloads on save, but a stopped server gives you clean tracebacks instead of a scrolling terminal.</li>
+  </ul>
+</section>
+
+<h2>A project is configuration; an app is a feature</h2>
+
+<p>The two commands that confuse every beginner are <code>startproject</code> and <code>startapp</code>, and the confusion comes from the words. A Django <strong>project</strong> is the container: one settings module, one root URLconf, one WSGI entry point. It owns the deployment, not the features. A Django <strong>application</strong> (or <em>app</em>) is a Python package containing one coherent slice of behaviour — its own models, views, templates, tests and migrations.</p>
+
+<p>You can build a whole site with a single app, and you can build a project with fifteen. The rule I use in production: an app is justified when its code could be removed without breaking the others, or when it owns models that nothing else defines. CampusHub will end up with three apps — <code>catalog</code> for courses and enrolments, <code>accounts</code> for the custom user, and <code>api</code> for the HTTP interface — and the boundary will save us when the project gets big.</p>
+
+<table>
+  <thead>
+    <tr><th>Question</th><th><code>startproject</code></th><th><code>startapp</code></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Creates</td><td><code>manage.py</code>, a settings package, root URLs, WSGI/ASGI entry points</td><td>A package with <code>models.py</code>, <code>views.py</code>, <code>admin.py</code>, <code>apps.py</code>, <code>migrations/</code></td></tr>
+    <tr><td>How many</td><td>Exactly one per project</td><td>As many as the domain needs</td></tr>
+    <tr><td>Registered in</td><td>—</td><td><code>INSTALLED_APPS</code></td></tr>
+    <tr><td>Owns</td><td>Configuration, database settings, deployment</td><td>Domain models, views, templates, tests</td></tr>
+    <tr><td>Reusable</td><td>No</td><td>Yes — an app can be installed in another project</td></tr>
+  </tbody>
+</table>
+
+<div class="callout callout--note">
+  <p class="callout__title">Note</p>
+  <p>The word "app" in Django does not mean a mobile app or a single-page application. It means a Python package that Django loads at startup and that may contain database models. A reusable third-party app such as <code>django.contrib.auth</code> follows exactly the same contract.</p>
+</div>
+
+<h2>What <code>startproject</code> actually wrote</h2>
+
+<p>In Chapter 1 you ran <code>django-admin startproject campus_hub .</code> and got a tree you were told not to worry about. Now read it line by line, because every later chapter edits one of these files.</p>
+
+<table>
+  <thead>
+    <tr><th>File</th><th>What it does</th><th>You will change it in</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>manage.py</code></td><td>Sets <code>DJANGO_SETTINGS_MODULE</code> and delegates to <code>django-admin</code>. Every command you run goes through it.</td><td>Chapter 11, when settings move into a package</td></tr>
+    <tr><td><code>campus_hub/settings.py</code></td><td>Ordinary Python module, imported once at startup. Every configuration value is a module-level name.</td><td>Every chapter</td></tr>
+    <tr><td><code>campus_hub/urls.py</code></td><td>Root URLconf: an ordered list from URL patterns to views.</td><td>Now, and Chapter 8</td></tr>
+    <tr><td><code>campus_hub/wsgi.py</code></td><td>Exposes <code>application</code>, the callable a WSGI server imports.</td><td>Chapter 17</td></tr>
+    <tr><td><code>campus_hub/asgi.py</code></td><td>The same for ASGI servers, used for async and WebSockets.</td><td>Rarely</td></tr>
+    <tr><td><code>campus_hub/__init__.py</code></td><td>Marks the package. Empty.</td><td>Never</td></tr>
+  </tbody>
+</table>
+
+<p><code>wsgi.py</code> is four lines of substance, and they are the bridge to Chapter 1:</p>
+
+<div class="code" data-file="campus_hub/wsgi.py" data-lang="python">
+<pre><code class="language-python">import os
+
+from django.core.wsgi import get_wsgi_application
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "campus_hub.settings")
+
+application = get_wsgi_application()
+</code></pre>
+</div>
+
+<p>That <code>application</code> object is the callable from the WSGI contract. <code>runserver</code> imports it; Gunicorn imports it in production with a command like <code>gunicorn campus_hub.wsgi:application</code>. The reason the same object works in both places is the contract you implemented by hand last chapter. Nothing in your views knows which server is in front of it.</p>
+
+<h2>Settings are Python, not a configuration language</h2>
+
+<p><code>settings.py</code> is a module, so configuration can compute, import and read the environment. That is a superpower you will use carefully in Chapter 11 and irresponsibly if nobody stops you. For now, four settings matter.</p>
+
+<div class="code" data-file="campus_hub/settings.py (excerpt)" data-lang="python">
+<pre><code class="language-python">from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+SECRET_KEY = "django-insecure-…"   # generated; never commit a real one
+DEBUG = True
+ALLOWED_HOSTS = []
+
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+]
+
+ROOT_URLCONF = "campus_hub.urls"
+WSGI_APPLICATION = "campus_hub.wsgi.application"
+
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "UTC"
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = "static/"
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+</code></pre>
+</div>
+
+<ul>
+  <li><strong><code>BASE_DIR</code></strong> is the directory containing <code>manage.py</code>. Every other path in the project is built from it, which is why the project can be cloned to a different machine and still run.</li>
+  <li><strong><code>DEBUG = True</code></strong> turns on detailed error pages, the auto-reloader, and automatic serving of static files. It also makes Django remember every SQL query it runs, which leaks memory. It is a development switch, not a preference.</li>
+  <li><strong><code>ALLOWED_HOSTS</code></strong> is the list of hostnames Django will answer for. While <code>DEBUG=True</code> and the list is empty, Django permits <code>localhost</code>, <code>127.0.0.1</code> and <code>[::1]</code> only. With <code>DEBUG=False</code> an empty list rejects every request — a deployment mistake you will make once.</li>
+  <li><strong><code>INSTALLED_APPS</code></strong> is the startup manifest. Django imports each entry, reads its models, and registers its templates and management commands. An app missing from this list behaves as if it does not exist.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">What startup actually does</p>
+  <p>Before the first request, <code>django.setup()</code> runs three phases: it populates the app registry from <code>INSTALLED_APPS</code>, imports every app's <code>models</code> module to build the model metadata, and fires the <code>ready()</code> hook on each <code>AppConfig</code>. That is why a model defined but never imported still gets a database table, and why app-loading errors ("django.core.exceptions.ImproperlyConfigured: Cannot import 'catalog'") appear before any URL is requested. When an interviewer asks why Django needs an app registry at all, the answer is cross-app model relationships: at import time, <code>ForeignKey("catalog.Course")</code> is a string precisely because the target model may not be imported yet.</p>
+</div>
+
+<h2>The URLconf is a routing table</h2>
+
+<p>In Chapter 1 you built a dictionary from paths to functions. Django's version is a list of <code>path()</code> objects, matched top to bottom, first match wins. Three arguments matter: the route pattern, the view, and the name used for reversing.</p>
+
+<div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+
+from . import views
+
+urlpatterns = [
+    path("", views.home, name="home"),
+    path("health/", views.health, name="health"),
+    path("", include("catalog.urls")),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+</div>
+
+<p>Two things about that list are easy to get wrong. First, order matters: <code>path("", include(...))</code> does not shadow <code>health/</code> or <code>admin/</code> because those patterns are listed before it, but a careless <code>path("&lt;slug:page&gt;/", ...)</code> at the top would swallow everything. Second, <code>include()</code> delegates: it strips the matched prefix and hands the remainder to the included URLconf. Keeping the app's routes in <code>catalog/urls.py</code> means the project file stays a table of contents.</p>
+
+<div class="code" data-file="catalog/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("courses/", views.course_list, name="course_list"),
+]
+</code></pre>
+</div>
+
+<p><code>name="course_list"</code> is not decoration. It lets any template write <code>{% url 'course_list' %}</code> instead of hard-coding <code>/courses/</code>, so moving the route later becomes a one-line change instead of a search-and-replace. Chapter 8 adds namespaces when two apps both want a <code>course_list</code> name.</p>
+
+<h2>A view is a function of the request</h2>
+
+<p>Every view receives an <code>HttpRequest</code> and returns an <code>HttpResponse</code>. The request object carries the method, the path, the query string, headers, cookies, the body and — once the authentication middleware has run — <code>request.user</code>. You will use a dozen of its attributes regularly; the rest are documentation reading.</p>
+
+<div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.http import HttpRequest, HttpResponse
+
+COURSES = [
+    {"code": "CS101", "title": "Introduction to Programming", "credits": 4, "department": "Computer Science"},
+    {"code": "CS231", "title": "Data Structures", "credits": 4, "department": "Computer Science"},
+    {"code": "MA110", "title": "Calculus I", "credits": 3, "department": "Mathematics"},
+    {"code": "PH150", "title": "Physics for Engineers", "credits": 4, "department": "Physics"},
+]
+
+
+def course_list(request: HttpRequest) -&gt; HttpResponse:
+    rows = "".join(
+        f"&lt;li&gt;{course['code']} — {course['title']} ({course['credits']} credits)&lt;/li&gt;"
+        for course in COURSES
+    )
+    html = f"&lt;h1&gt;Spring 2027 catalogue&lt;/h1&gt;&lt;ul&gt;{rows}&lt;/ul&gt;"
+    return HttpResponse(html)
+</code></pre>
+</div>
+
+<p>Note what is missing: no status code, because <code>200</code> is the default; no headers, because Django sets <code>Content-Type: text/html; charset=utf-8</code> for you. And note what is dangerous: the f-string assembles HTML from data. Today the data is a literal in the same file. In <a href="#/c/05-querysets-in-depth">Chapter 5</a> it comes from a database, and in <a href="#/c/03-templates-and-static-files">Chapter 3</a> you replace this string with a template before it becomes an injection bug.</p>
+
+<p><strong><code>JsonResponse</code></strong> is a subclass of <code>HttpResponse</code> that serialises a dict with <code>json.dumps</code> and sets <code>Content-Type: application/json</code>. Use it for machine clients and health checks; use <code>HttpResponse</code> for HTML. Do not hand-build JSON with f-strings: quoting, escaping and non-serialisable types will find you.</p>
+
+<div class="code" data-file="catalog/views.py (detail view)" data-lang="python">
+<pre><code class="language-python">from django.http import HttpRequest, HttpResponse, JsonResponse
+
+
+def course_detail(request: HttpRequest, code: str) -&gt; HttpResponse:
+    course = next((c for c in COURSES if c["code"] == code), None)
+    if course is None:
+        return HttpResponse(f"&lt;h1&gt;No course {code}&lt;/h1&gt;", status=404)
+    return HttpResponse(f"&lt;h1&gt;{course['title']}&lt;/h1&gt;&lt;p&gt;{course['credits']} credits&lt;/p&gt;")
+
+
+def health(request: HttpRequest) -&gt; JsonResponse:
+    return JsonResponse({"status": "ok", "service": "campus-hub"})
+</code></pre>
+</div>
+
+<p>Status codes are part of your API. <code>200</code> means "here it is", <code>201</code> "created", <code>301</code>/<code>302</code> "look elsewhere", <code>400</code> "your request is malformed", <code>403</code> "authenticated but not allowed", <code>404</code> "no such resource", <code>405</code> "wrong method", <code>500</code> "we broke". Returning <code>200</code> with the text "not found" breaks every client, crawler and monitor that reads status codes.</p>
+
+<figure class="figure">
+<pre class="diagram">  browser
+     │  GET /courses/ HTTP/1.1
+     ▼
+  ┌───────────────────────────┐
+  │ WSGI server               │   builds environ, calls application
+  │ runserver / Gunicorn      │
+  └────────────┬──────────────┘
+               ▼
+  middleware ─ request phase, top to bottom
+     SecurityMiddleware → SessionMiddleware → CommonMiddleware
+     → CsrfViewMiddleware → AuthenticationMiddleware → Messages
+               ▼
+  URL resolver ── no pattern matches ──▶ 404 view ──▶ response
+               │ match, view + kwargs
+               ▼
+  view function ──▶ ORM queries, template render, business rules
+               ▼
+  HttpResponse (status, headers, body)
+               ▼
+  middleware ─ response phase, bottom to top (may rewrite)
+               ▼
+  WSGI server ── status line, headers, body ──▶ browser</pre>
+  <figcaption><b>Figure 1.</b> The full lifecycle of one request. Every box is a place you will eventually debug.</figcaption>
+</figure>
+
+<h2>MVT is MVC wearing a different hat</h2>
+
+<p>Django's documentation calls its pattern <strong>MVT</strong>: Model, View, Template. Textbooks teach <strong>MVC</strong>: Model, View, Controller. The mapping is not one-to-one, and pretending otherwise causes real confusion when you read other frameworks.</p>
+
+<table>
+  <thead>
+    <tr><th>Responsibility</th><th>Classic MVC</th><th>Django MVT</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Data and rules</td><td>Model</td><td>Model (<code>models.py</code>)</td></tr>
+    <tr><td>Presentation</td><td>View</td><td>Template (<code>*.html</code>)</td></tr>
+    <tr><td>Request handling and control flow</td><td>Controller</td><td>View (<code>views.py</code>) + URLconf</td></tr>
+  </tbody>
+</table>
+
+<p>So when a Django developer says "view", they mean the function that decides what happens. The HTML lives in the template. The URLconf is the dispatcher that decides which controller runs. If an interviewer asks whether Django follows MVC, the accurate answer is: it follows the same separation of concerns, but it names the controller "view" and the view "template", and its URLconf is a first-class routing layer rather than a framework detail.</p>
+
+<h2>manage.py and the server you must not ship</h2>
+
+<p><code>manage.py</code> is a thin wrapper: it sets <code>DJANGO_SETTINGS_MODULE=campus_hub.settings</code> and calls <code>django.core.management.execute_from_command_line</code>. That is why every command starts with it, and why running <code>python -c "import django"</code> does not give you project context.</p>
+
+<table>
+  <thead>
+    <tr><th>Command</th><th>What it does</th><th>When you will use it</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>runserver</code></td><td>Development server with auto-reload</td><td>Every day</td></tr>
+    <tr><td><code>check</code></td><td>Validates settings and models without starting a server</td><td>Before every commit</td></tr>
+    <tr><td><code>startapp</code></td><td>Scaffolds an application package</td><td>Now, and Chapter 9</td></tr>
+    <tr><td><code>makemigrations</code> / <code>migrate</code></td><td>Generates and applies schema changes</td><td>Chapters 4–6</td></tr>
+    <tr><td><code>shell</code></td><td>Python REPL with Django loaded</td><td>Debugging queries</td></tr>
+    <tr><td><code>collectstatic</code></td><td>Copies static files into <code>STATIC_ROOT</code></td><td>Chapters 11 and 17</td></tr>
+  </tbody>
+</table>
+
+<p><code>runserver</code> is a WSGI server built on <code>wsgiref</code> plus a reloader. Every time you save a Python file, a watcher thread notices the modification and restarts the process — which is why your in-memory variables vanish and why an import error appears instantly. It serves static files itself only because <code>DEBUG=True</code>; the <code>staticfiles</code> app installs a handler that production servers never use.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Do not deploy runserver</p>
+  <p><code>runserver</code> handles one request at a time by default, has no process management, no timeouts, no graceful shutdown, and prints stack traces to the browser. It is a development convenience. <a href="#/c/17-deployment-with-docker">Chapter 17</a> replaces it with Gunicorn workers in a container; the code does not change, the server does.</p>
+</div>
+
+<h2>Guided walkthrough: create the app</h2>
+
+<div class="codewalk">
+  <p class="codewalk__title">From one file to an application boundary</p>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">1</span> Scaffold the app</p>
+    <p>Run this from the directory containing <code>manage.py</code>. Using <code>manage.py</code> rather than <code>django-admin</code> means the new app is created with the project's settings context available.</p>
+    <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py startapp catalog
+python manage.py check
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">2</span> Register it</p>
+    <p>Add <code>"catalog"</code> to <code>INSTALLED_APPS</code>. Placement does not matter for models, but keeping local apps after Django's makes the manifest readable.</p>
+    <div class="code" data-file="campus_hub/settings.py (excerpt)" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "catalog",
+]
+</code></pre>
+    </div>
+    <p>If you skip this step, imports still work — Python finds the package — but Django does not know about the app's models or templates. That is why forgetting it produces a <code>TemplateDoesNotExist</code> later rather than an obvious error now.</p>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">3</span> Give the app its own URLs</p>
+    <p>Create <code>catalog/urls.py</code>. The app decides its own paths; the project decides where they are mounted.</p>
+    <div class="code" data-file="catalog/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("courses/", views.course_list, name="course_list"),
+    path("courses/&lt;str:code&gt;/", views.course_detail, name="course_detail"),
+]
+</code></pre>
+    </div>
+  </div>
+
+  <div class="step">
+    <p class="step__title"><span class="step__n">4</span> Include it from the project</p>
+    <p>The root URLconf keeps the operational routes (<code>/</code>, <code>/health/</code>, <code>/admin/</code>) and delegates the catalogue.</p>
+    <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+
+from . import views
+
+urlpatterns = [
+    path("", views.home, name="home"),
+    path("health/", views.health, name="health"),
+    path("", include("catalog.urls")),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Add a <code>/about/</code> route. It must live in the catalog app, return an HTML response containing the string "CampusHub", and be reachable by name from a template with <code>{% url 'about' %}</code>.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>The view belongs with the app's other views, and the path belongs in <code>catalog/urls.py</code> so the project URLconf stays a table of contents. Naming the route is what makes reverse lookup possible.</p>
+    <div class="code" data-file="catalog/views.py (append)" data-lang="python">
+<pre><code class="language-python">def about(request: HttpRequest) -&gt; HttpResponse:
+    return HttpResponse("&lt;h1&gt;About CampusHub&lt;/h1&gt;&lt;p&gt;A CS 493 project.&lt;/p&gt;")
+</code></pre>
+    </div>
+    <div class="code" data-file="catalog/urls.py (append)" data-lang="python">
+<pre><code class="language-python">path("about/", views.about, name="about"),
+</code></pre>
+    </div>
+  </details>
+</div>
+
+<h2>Reading the two tracebacks you will meet first</h2>
+
+<p>Django's debug page is long because it is useful: it shows the exception, the traceback with local variables, the request, the settings and the URL pattern that matched. Read the last line of the traceback first, then the first frame inside your own code.</p>
+
+<div class="code" data-file="terminal" data-lang="text">
+<pre><code class="language-text">ModuleNotFoundError: No module named 'catalog'
+</code></pre>
+</div>
+
+<p>That message means Python's import system could not find the package at all. Three causes, in order of likelihood: you ran the command from the wrong directory; the app was never created with <code>startapp</code>; or the virtual environment is not active so a site-packages app is missing. It is <em>not</em> caused by forgetting <code>INSTALLED_APPS</code> — that produces a different error, <code>django.core.exceptions.ImproperlyConfigured: Cannot import 'catalog'</code>, because the app exists but fails to import.</p>
+
+<div class="code" data-file="terminal" data-lang="text">
+<pre><code class="language-text">django.core.exceptions.DisallowedHost: Invalid HTTP_HOST header: 'campus.local:8000'.
+You may need to add 'campus.local' to ALLOWED_HOSTS.
+</code></pre>
+</div>
+
+<p>This one is a security feature, not a bug. Django validates the <code>Host</code> header to prevent cache-poisoning and password-reset poisoning attacks, where an attacker makes your application emit links pointing at their domain. In development, add the host you actually use; in production, add your real domain. Never use <code>["*"]</code>.</p>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The trap: "it worked in runserver"</p>
+  <p>Set <code>DEBUG = False</code> locally and every route 500s with <code>CommandError: You must set settings.ALLOWED_HOSTS if DEBUG is False</code> or, worse, an empty 400. Django refuses to guess. Set <code>ALLOWED_HOSTS = ["127.0.0.1", "localhost"]</code> and note that static files stop being served unless you pass <code>runserver --insecure</code>. Both behaviours are rehearsals for production, where a real server handles static files and <code>ALLOWED_HOSTS</code> is mandatory.</p>
+</div>
+
+<h2>CampusHub v0.2: the build</h2>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.2</h2>
+  <p class="build__tag">campus_hub → catalog/, campus_hub/urls.py, campus_hub/settings.py</p>
+
+  <p>By the end of this section the project has an application boundary, a real course list served from a list of dicts, a detail route with correct 404 behaviour, and a health endpoint that lives with the project rather than the domain. Chapter 3 replaces the string concatenation with templates; the routes and the data shape survive.</p>
+
+  <p><strong>1. Create and register the app.</strong></p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py startapp catalog
+</code></pre>
+  </div>
+
+  <div class="code" data-file="campus_hub/settings.py (excerpt)" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "catalog",
+]
+</code></pre>
+  </div>
+
+  <p><strong>2. Write the app's views.</strong> Replace the generated contents of <code>catalog/views.py</code> with this file. The data lives here only until Chapter 4 gives it a database.</p>
+
+  <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.http import HttpRequest, HttpResponse
+
+COURSES = [
+    {"code": "CS101", "title": "Introduction to Programming", "credits": 4, "department": "Computer Science"},
+    {"code": "CS231", "title": "Data Structures", "credits": 4, "department": "Computer Science"},
+    {"code": "CS340", "title": "Databases", "credits": 3, "department": "Computer Science"},
+    {"code": "MA110", "title": "Calculus I", "credits": 3, "department": "Mathematics"},
+    {"code": "PH150", "title": "Physics for Engineers", "credits": 4, "department": "Physics"},
+]
+
+
+def course_list(request: HttpRequest) -&gt; HttpResponse:
+    rows = "".join(
+        f"&lt;li&gt;{course['code']} — {course['title']} "
+        f"({course['credits']} credits, {course['department']})&lt;/li&gt;"
+        for course in COURSES
+    )
+    html = f"&lt;h1&gt;Spring 2027 catalogue&lt;/h1&gt;&lt;ul&gt;{rows}&lt;/ul&gt;"
+    return HttpResponse(html)
+
+
+def course_detail(request: HttpRequest, code: str) -&gt; HttpResponse:
+    course = next((c for c in COURSES if c["code"] == code), None)
+    if course is None:
+        return HttpResponse(
+            f"&lt;h1&gt;No course with code {code}&lt;/h1&gt;", status=404
+        )
+    return HttpResponse(
+        f"&lt;h1&gt;{course['title']}&lt;/h1&gt;"
+        f"&lt;p&gt;{course['code']} · {course['credits']} credits · {course['department']}&lt;/p&gt;"
+    )
+
+
+def about(request: HttpRequest) -&gt; HttpResponse:
+    return HttpResponse("&lt;h1&gt;About CampusHub&lt;/h1&gt;&lt;p&gt;A CS 493 project.&lt;/p&gt;")
+</code></pre>
+  </div>
+
+  <p><strong>3. Add the app URLconf.</strong> New file, complete contents.</p>
+
+  <div class="code" data-file="catalog/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("courses/", views.course_list, name="course_list"),
+    path("courses/&lt;str:code&gt;/", views.course_detail, name="course_detail"),
+    path("about/", views.about, name="about"),
+]
+</code></pre>
+  </div>
+
+  <p><strong>4. Delegate from the project.</strong> Replace <code>campus_hub/urls.py</code> so it keeps the operational routes and includes the app.</p>
+
+  <div class="code" data-file="campus_hub/urls.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.urls import include, path
+
+from . import views
+
+urlpatterns = [
+    path("", views.home, name="home"),
+    path("health/", views.health, name="health"),
+    path("", include("catalog.urls")),
+    path("admin/", admin.site.urls),
+]
+</code></pre>
+  </div>
+
+  <p><strong>5. Keep the project-level views.</strong> <code>campus_hub/views.py</code> stays as Chapter 1 left it, except that <code>home</code> now links to the catalogue. Update it to this:</p>
+
+  <div class="code" data-file="campus_hub/views.py" data-lang="python">
+<pre><code class="language-python">from django.http import HttpRequest, HttpResponse, JsonResponse
+
+
+def home(request: HttpRequest) -&gt; HttpResponse:
+    return HttpResponse(
+        "&lt;h1&gt;CampusHub&lt;/h1&gt;"
+        "&lt;p&gt;Spring 2027 catalogue.&lt;/p&gt;"
+        '&lt;p&gt;&lt;a href="/courses/"&gt;Browse the catalogue&lt;/a&gt;&lt;/p&gt;'
+    )
+
+
+def health(request: HttpRequest) -&gt; JsonResponse:
+    return JsonResponse({"status": "ok", "service": "campus-hub"})
+</code></pre>
+  </div>
+
+  <p><strong>6. Extend <code>.gitignore</code>.</strong> Three more lines, because the next chapters generate files you do not want in git.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">printf 'staticfiles/\n*.sqlite3-journal\n.DS_Store\n' &gt;&gt; .gitignore
+</code></pre>
+  </div>
+
+  <p><strong>7. Verify, then commit.</strong> The expected output is shown inline. A <code>404</code> for an unknown course is the point of the detail view, not a failure.</p>
+
+  <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py check
+python manage.py runserver
+# in a second terminal:
+curl -s http://127.0.0.1:8000/courses/ | grep -c "&lt;li&gt;"        # 5
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/courses/CS101/   # 200
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/courses/XX999/   # 404
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/about/           # 200
+
+git add -A
+git commit -m "ch02: catalog app with course list and detail views"
+</code></pre>
+  </div>
+
+  <p><strong>Definition of done.</strong></p>
+  <ul>
+    <li><code>python manage.py check</code> reports <code>System check identified no issues (0 silenced).</code></li>
+    <li><code>/courses/</code> lists five courses; <code>/courses/CS231/</code> names the course; an unknown code returns 404.</li>
+    <li><code>/health/</code> still returns JSON — you did not break the operational route while adding the app.</li>
+    <li><code>git status --short</code> is empty and <code>db.sqlite3</code> is untracked.</li>
+  </ul>
+
+  <p>One question for <code>NOTES.md</code>: the course list is assembled with an f-string today. Write down the exact input you would have to control as an attacker to inject a <code>&lt;script&gt;</code> tag, and what stops you today. Chapter 3 gives the answer Django expects.</p>
+</section>
+
+<section class="quiz" data-quiz="02">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> You are adding a self-contained feature with its own models, views and templates. What do you create?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A second project with <code>startproject</code></button>
+      <button type="button" class="quiz__opt" data-opt="b">An app with <code>startapp</code>, added to <code>INSTALLED_APPS</code></button>
+      <button type="button" class="quiz__opt" data-opt="c">A new <code>urls.py</code> in the project package</button>
+      <button type="button" class="quiz__opt" data-opt="d">A new settings module</button>
+    </div>
+    <p class="quiz__explain">One project per deployment; features are apps. A project can contain many apps, and only apps appear in <code>INSTALLED_APPS</code>. A second project would mean a second settings module and WSGI entry point, which is a separate deployment, not a feature.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> What does <code>path("", include("catalog.urls"))</code> do?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Imports <code>catalog.urls</code> and appends its patterns to the project settings</button>
+      <button type="button" class="quiz__opt" data-opt="b">Redirects requests for <code>/</code> to the catalog app</button>
+      <button type="button" class="quiz__opt" data-opt="c">Merges the catalog models into the project</button>
+      <button type="button" class="quiz__opt" data-opt="d">Delegates matching to the app's URLconf after stripping the matched prefix</button>
+    </div>
+    <p class="quiz__explain"><code>include()</code> hands the remaining path to another URLconf. With the prefix <code>""</code> nothing is stripped, so <code>/courses/</code> reaches the app's <code>"courses/"</code> pattern. Mounting at <code>path("catalog/", include(...))</code> would make the public path <code>/catalog/courses/</code>.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> <code>DEBUG = False</code> and <code>ALLOWED_HOSTS = []</code>. A request arrives with <code>Host: example.com</code>. What happens?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It is rejected, because no host is allowed when <code>DEBUG</code> is off</button>
+      <button type="button" class="quiz__opt" data-opt="b">It succeeds, because <code>ALLOWED_HOSTS</code> only applies in production</button>
+      <button type="button" class="quiz__opt" data-opt="c">It succeeds for localhost only</button>
+      <button type="button" class="quiz__opt" data-opt="d">Django asks for confirmation in the terminal</button>
+    </div>
+    <p class="quiz__explain">The empty-list exception exists only while <code>DEBUG=True</code>, when Django allows <code>localhost</code>, <code>127.0.0.1</code> and <code>[::1]</code>. With <code>DEBUG=False</code> an empty list rejects every host, which is a common first-deploy failure.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Which statement about Django's MVT naming is accurate?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Django has no controller, so it cannot follow MVC</button>
+      <button type="button" class="quiz__opt" data-opt="b">The Django template is the controller</button>
+      <button type="button" class="quiz__opt" data-opt="c">Django's "view" is the controller and its "template" is the view</button>
+      <button type="button" class="quiz__opt" data-opt="d">MVT is a different pattern unrelated to MVC</button>
+    </div>
+    <p class="quiz__explain">Django keeps the separation of concerns but renames two roles: the function in <code>views.py</code> controls the request, and the HTML template presents the result. The URLconf adds explicit routing on top, which classic MVC leaves to the framework.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">5</span> You add <code>catalog</code> to <code>INSTALLED_APPS</code> but never create the package. What error appears?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>TemplateDoesNotExist</code></button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>ModuleNotFoundError</code> while loading the app registry</button>
+      <button type="button" class="quiz__opt" data-opt="c"><code>DisallowedHost</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">A 404 for <code>/courses/</code></button>
+    </div>
+    <p class="quiz__explain">Django imports every entry in <code>INSTALLED_APPS</code> during <code>django.setup()</code>, before serving anything, so a missing package fails at startup with <code>ModuleNotFoundError</code>. <code>TemplateDoesNotExist</code> would mean the package exists but the template file or the app registration does not.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add a <code>/courses/&lt;code&gt;/</code> route that returns the course as JSON instead of HTML, using <code>JsonResponse</code>. Then explain why the existing HTML route and the JSON route cannot share one URL without content negotiation.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Create a second app called <code>pages</code> that owns <code>/</code>, <code>/about/</code> and <code>/contact/</code>, and move the project's <code>home</code> view into it. Keep <code>/health/</code> in the project. Then answer: what broke, and which of the three views would you argue belongs to the project rather than an app?</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Add a small middleware class that records the request path, the status code and the wall-clock duration, and writes one line per request to stdout. Register it last in <code>MIDDLEWARE</code>, then first, and record the difference in your README. Explain why the ordering changes what the middleware can see, and why a timing middleware must measure in both directions.</p>
+  </div>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/intro/tutorial01/">Django tutorial, part 1</a> — the official version of this chapter, useful as a second explanation.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/settings/">Django settings reference</a> — every setting, with defaults; bookmark it.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/http/urls/">URL dispatcher</a> — <code>path()</code> converters, <code>include()</code> and reverse resolution.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/applications/">Applications</a> — the app registry, <code>AppConfig</code> and the <code>ready()</code> hook.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/request-response/">Request and response objects</a> — the attributes you will use in every view.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="02-anatomy-of-a-django-project">Mark chapter complete</button>
+</footer>

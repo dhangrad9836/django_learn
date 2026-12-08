@@ -1,0 +1,721 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 2 · Data <span class="dot"></span> <span>Week 6</span></p>
+  <h1>Data modelling &amp; relationships</h1>
+  <p class="lede">Views are cheap to rewrite; tables are not. This chapter turns CampusHub's three flat models into a schema with real relationships, database-enforced invariants, and an enrolment rule that stays correct when two students click at the same millisecond.</p>
+  <ul class="meta-row">
+    <li>Chapter 06</li>
+    <li>Intermediate</li>
+    <li>115 minutes</li>
+    <li>CampusHub v0.6</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Choose between <code>CASCADE</code>, <code>PROTECT</code>, <code>RESTRICT</code> and <code>SET_NULL</code> and predict exactly what a delete does in each case.</li>
+    <li>Model one-to-many and many-to-many relationships, including a <code>through</code> model that carries its own fields.</li>
+    <li>Enforce invariants with <code>UniqueConstraint</code> and <code>CheckConstraint</code>, and explain why <code>choices</code> alone enforces nothing.</li>
+    <li>Change a populated table in three safe steps using a schema migration and a data migration.</li>
+    <li>Implement capacity-checked enrolment as an atomic service function using <code>select_for_update</code>.</li>
+    <li>Explain the read-modify-write race and what the database does — and does not — do to prevent it.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapter 05 complete: CampusHub v0.5 runs, with at least three <code>Course</code> rows and a superuser created by <code>createsuperuser</code>.</li>
+    <li>The database is SQLite for now. Chapter 17 moves you to PostgreSQL, and one section below explains why that move matters for concurrency.</li>
+    <li>No new packages. Everything in this chapter is in Django itself.</li>
+  </ul>
+</section>
+
+<h2>A schema outlives the code that wrote it</h2>
+
+<p>Every view you have written so far is disposable. You could delete <code>catalog/views.py</code> and rebuild it in an afternoon. The tables underneath are not disposable: they hold the rows that a registrar, a finance office and a student's transcript will depend on for years. That asymmetry is why data modelling gets its own chapter and why the decisions here are the ones interviewers probe hardest.</p>
+
+<p><strong>Normalisation</strong> is the discipline of storing each fact exactly once. In practice, three rules cover almost everything you will build:</p>
+
+<ul>
+  <li><strong>First normal form:</strong> a column holds one value, not a list. No comma-separated course codes in a single cell.</li>
+  <li><strong>Second normal form:</strong> every non-key column depends on the whole key, not part of a composite key. If a table is keyed by <code>(student, course)</code>, the course title belongs on the course, not on the enrolment.</li>
+  <li><strong>Third normal form:</strong> no column depends on another non-key column. A department's name belongs in <code>Department</code>, not copied into every course row.</li>
+</ul>
+
+<p>Beginners resist this because denormalised data looks simpler to read. Consider the shortcut: add a <code>students = models.JSONField(default=list)</code> column to <code>Course</code> and append user IDs. It works in a demo and fails in production for five separate reasons:</p>
+
+<table>
+  <thead>
+    <tr><th>Problem</th><th>What it looks like</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>No referential integrity</td><td>A deleted user's ID stays in the list forever. Nothing stops it.</td></tr>
+    <tr><td>Lost updates</td><td>Two requests read <code>[1, 2]</code>, both append, one write overwrites the other: a seat silently disappears.</td></tr>
+    <tr><td>No uniqueness</td><td>A double-click appends the same student twice.</td></tr>
+    <tr><td>Unqueryable</td><td>"Which students are in CS231?" becomes a full table scan and Python filtering.</td></tr>
+    <tr><td>No history</td><td>When did this student enrol? When did they drop? The list remembers nothing.</td></tr>
+  </tbody>
+</table>
+
+<p>The rule that follows: <strong>if a thing has identity, a lifecycle, or attributes of its own, it gets a table.</strong> An enrolment is not a list entry. It has a status, a timestamp, and rules about when it may change. It is an entity, and it gets a model.</p>
+
+<h2>Foreign keys: relationships with rules</h2>
+
+<p>A <code>ForeignKey</code> does three jobs at once, and conflating them is where most modelling mistakes start. It stores the related row's primary key, it adds a database-level constraint that the key exists, and it gives you a Python descriptor so <code>enrollment.course</code> returns an object instead of an integer.</p>
+
+<p>The one argument you cannot avoid is <code>on_delete</code>, which answers a question with no default: what happens to this row when the row it points at disappears? Django forces you to type it because every answer is wrong in some situation.</p>
+
+<table>
+  <thead>
+    <tr><th>Option</th><th>Behaviour</th><th>Use it when</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>CASCADE</code></td><td>Delete the children too.</td><td>The child cannot exist alone: an enrolment without a course is meaningless.</td></tr>
+    <tr><td><code>PROTECT</code></td><td>Raise <code>ProtectedError</code> and delete nothing.</td><td>Financial or academic records you must never silently lose.</td></tr>
+    <tr><td><code>RESTRICT</code></td><td>Raise <code>RestrictedError</code>, but allow deletion if the child is also being deleted in the same operation.</td><td>Like <code>PROTECT</code>, with fewer false alarms during bulk cleanup.</td></tr>
+    <tr><td><code>SET_NULL</code></td><td>Set the column to <code>NULL</code>. Requires <code>null=True</code>.</td><td>The relationship is optional and the child survives on its own.</td></tr>
+    <tr><td><code>SET_DEFAULT</code></td><td>Set the column to its field default.</td><td>A sensible "unknown" or "archived" placeholder exists.</td></tr>
+    <tr><td><code>DO_NOTHING</code></td><td>Do nothing. The database will usually reject the delete with an integrity error.</td><td>Almost never. It exists for hand-managed schemas and legacy tables.</td></tr>
+  </tbody>
+</table>
+
+<p>For CampusHub, <code>Course.department</code> and <code>Course.term</code> should be <code>PROTECT</code>: deleting a term is a deliberate administrative act that should require moving its courses first. Deleting a <em>course</em>, by contrast, should take its enrolments with it, because an enrolment row pointing at a course that no longer exists is corruption. Deleting a <em>student</em> is a policy decision — <code>CASCADE</code> is what most student projects do, while a real registrar would <code>PROTECT</code> or anonymise instead, because transcript records have retention requirements.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">Why <code>settings.AUTH_USER_MODEL</code> and not <code>User</code></p>
+  <p>Importing <code>django.contrib.auth.models.User</code> directly welds your schema to the default user. Chapter 9 replaces it with a custom model. Referring to <code>settings.AUTH_USER_MODEL</code> as a string lets Django resolve the right model at runtime, so the swap does not require touching <code>Enrollment</code>. This is the single most common piece of advice given to new Django developers, and it is worth following even in a course project.</p>
+</div>
+
+<p>The other argument worth knowing is <code>related_name</code>. It sets the attribute on the <em>other</em> side of the relationship. Without it, Django generates <code>enrollment_set</code>, which is ugly and ambiguous the moment a model has two foreign keys to the same target. Name both directions explicitly:</p>
+
+<div class="code" data-file="catalog/models.py (excerpt)" data-lang="python">
+<pre><code class="language-python">student = models.ForeignKey(
+    settings.AUTH_USER_MODEL,
+    on_delete=models.CASCADE,
+    related_name="enrollments",
+)
+course = models.ForeignKey(
+    "catalog.Course",
+    on_delete=models.CASCADE,
+    related_name="enrollments",
+)
+</code></pre>
+</div>
+
+<p>Now the queries read like the domain: <code>request.user.enrollments.all()</code>, <code>course.enrollments.filter(status="enrolled")</code>. Foreign keys are indexed by Django automatically, so filtering on <code>course_id</code> is fast without extra work. Using <code>related_name="+"</code> opts out of the reverse accessor entirely; do that only when the reverse name genuinely has no meaning.</p>
+
+<h2>Three shapes, one tool</h2>
+
+<p>Almost every relationship you will model is one of three shapes. The first is <strong>one-to-many</strong>: one department, many courses. That is a <code>ForeignKey</code> on the many side, which you already have.</p>
+
+<p>The second is <strong>one-to-one</strong>: one user, one student profile. That is a <code>OneToOneField</code>, which is a foreign key with a unique constraint. Reach for it when the two things share a lifecycle and you want to split a model that has grown too wide, or when the profile is optional while the user is not.</p>
+
+<p>The third shape is where Django beginners get stuck: <strong>many-to-many with attributes</strong>. A student takes many courses; a course has many students. If the relationship had no data of its own, a plain <code>ManyToManyField</code> would be enough and Django would create the join table for you. But enrolment carries a status and a timestamp, so the relationship is an entity. Django calls this a <strong>through model</strong>, and CampusHub's <code>Enrollment</code> is exactly that.</p>
+
+<figure class="figure">
+<pre class="diagram">┌────────────┐  1     *  ┌──────────┐  *     1  ┌──────────┐
+│ Department │───────────│  Course  │───────────│   Term   │
+└────────────┘           └────┬─────┘           └──────────┘
+                              │ 1
+                              │
+                              │ *
+                        ┌─────┴──────────┐
+                        │   Enrollment   │   ← the through model
+                        │ status         │
+                        │ enrolled_at    │
+                        └─────┬──────────┘
+                              │ *
+                              │
+                              │ 1
+                        ┌─────┴──────┐
+                        │    User    │
+                        └────────────┘
+
+Course *──────* User, resolved by Enrollment, which carries the payload.</pre>
+  <figcaption><b>Figure 1.</b> The join table is not plumbing here — it is the record the registrar cares about. That is the test for whether a relationship deserves a model.</figcaption>
+</figure>
+
+<p>If <code>catalog/models.py</code> does not already import it, add <code>from django.conf import settings</code> at the top — <code>AUTH_USER_MODEL</code> is resolved through it.</p>
+
+<div class="code" data-file="catalog/models.py (append)" data-lang="python">
+<pre><code class="language-python">class Enrollment(models.Model):
+    class Status(models.TextChoices):
+        ENROLLED = "enrolled", "Enrolled"
+        WAITLISTED = "waitlisted", "Waitlisted"
+        DROPPED = "dropped", "Dropped"
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="enrollments",
+    )
+    course = models.ForeignKey(
+        "catalog.Course",
+        on_delete=models.CASCADE,
+        related_name="enrollments",
+    )
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.ENROLLED,
+    )
+    enrolled_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-enrolled_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student", "course"],
+                name="unique_student_course",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["course", "status"], name="enroll_course_status_idx"),
+        ]
+
+    def __str__(self) -&gt; str:
+        return f"{self.student} in {self.course} ({self.get_status_display()})"
+</code></pre>
+</div>
+
+<p>Add the many-to-many accessor to <code>Course</code> so the domain reads naturally. Note the <code>through</code> argument: it tells Django the join table already exists and must not be created or managed automatically.</p>
+
+<div class="code" data-file="catalog/models.py (add to Course)" data-lang="python">
+<pre><code class="language-python">students = models.ManyToManyField(
+    settings.AUTH_USER_MODEL,
+    through="Enrollment",
+    related_name="courses",
+    blank=True,
+)
+</code></pre>
+</div>
+
+<p>This accessor is read-only, and that surprises people. Run <code>course.students.add(user)</code> on a through relationship and Django refuses:</p>
+
+<div class="code" data-file="terminal" data-lang="text">
+<pre><code class="language-text">AttributeError: Cannot use add() on a ManyToManyField which specifies an
+intermediary model. Use catalog.Enrollment's manager instead.
+</code></pre>
+</div>
+
+<p>That error is correct and useful. A bare join table row has nowhere to put a status, so <code>add()</code> would have to invent one. Creating the <code>Enrollment</code> explicitly is the only honest API, and it is why the service function later in this chapter is the single place where enrolment happens.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">What <code>through</code> actually does</p>
+  <p>A plain <code>ManyToManyField</code> produces a hidden table with three columns: <code>id</code>, and the two foreign keys, with a unique constraint across the pair. A <code>through</code> model produces exactly the same table shape plus whatever fields you declare, and gives you a model class to query, admin, and validate. There is no performance difference worth mentioning: the SQL is identical. The difference is that one is an implementation detail and the other is part of your domain model. If you later add a field to the join table, Django's migration for a plain M2M is a schema change you cannot express in the ORM; with a through model it is an ordinary <code>AddField</code>.</p>
+</div>
+
+<h2>Constraints: making the database disagree with you</h2>
+
+<p><code>choices</code> is a Python-level convenience. It renders a dropdown in forms and validates in <code>full_clean()</code>. It does not stop a single row from containing <code>status="banana"</code>, because Django stores the value in a plain <code>VARCHAR</code>. Anything that writes around the ORM — a data migration with a bug, a <code>bulk_create</code>, a <code>QuerySet.update()</code>, a colleague with a SQL client — can write a value the model claims is impossible.</p>
+
+<p><strong>Database constraints</strong> are the last line of defence, and they cost nothing at runtime. Declare them in <code>Meta.constraints</code>, next to the model they protect.</p>
+
+<div class="code" data-file="catalog/models.py (Enrollment.Meta, final form)" data-lang="python">
+<pre><code class="language-python">class Meta:
+    ordering = ["-enrolled_at"]
+    constraints = [
+        models.UniqueConstraint(
+            fields=["student", "course"],
+            name="unique_student_course",
+        ),
+        models.CheckConstraint(
+            condition=models.Q(status__in=["enrolled", "waitlisted", "dropped"]),
+            name="enrollment_status_valid",
+        ),
+    ]
+    indexes = [
+        models.Index(fields=["course", "status"], name="enroll_course_status_idx"),
+    ]
+</code></pre>
+</div>
+
+<p>And on <code>Course</code>, a capacity that cannot go negative:</p>
+
+<div class="code" data-file="catalog/models.py (Course.Meta)" data-lang="python">
+<pre><code class="language-python">constraints = [
+    models.UniqueConstraint(fields=["term", "code"], name="unique_course_per_term"),
+    models.CheckConstraint(
+        condition=models.Q(capacity__gte=0),
+        name="course_capacity_non_negative",
+    ),
+]
+</code></pre>
+</div>
+
+<div class="callout callout--note">
+  <p class="callout__title">Django 5.1 changed this keyword</p>
+  <p><code>CheckConstraint(check=...)</code> was the spelling for a decade. Since Django 5.1 the keyword is <code>condition=</code>, and <code>check</code> is deprecated. If you copy an older tutorial you will get a <code>RemovedInDjango60Warning</code> in 5.2. Use <code>condition</code>.</p>
+</div>
+
+<p>Read the generated SQL before you trust a constraint. <code>sqlmigrate</code> prints exactly what the database will execute, which is also the fastest way to learn what the ORM is doing:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+python manage.py showmigrations catalog        # note the newest number
+python manage.py sqlmigrate catalog 0002       # use the number you just saw
+</code></pre>
+</div>
+
+<p>Migration numbers depend on how many migrations Chapter 4 produced, so read the number from <code>showmigrations</code> rather than assuming it is <code>0002</code>.</p>
+
+<div class="code" data-file="sqlmigrate output (abridged)" data-lang="sql">
+<pre><code class="language-sql">CREATE TABLE "catalog_enrollment" (
+    "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "status" varchar(10) NOT NULL,
+    "enrolled_at" datetime NOT NULL,
+    "course_id" bigint NOT NULL REFERENCES "catalog_course" ("id"),
+    "student_id" integer NOT NULL REFERENCES "auth_user" ("id"),
+    CONSTRAINT "unique_student_course" UNIQUE ("student_id", "course_id"),
+    CONSTRAINT "enrollment_status_valid"
+        CHECK ("status" IN ('enrolled', 'waitlisted', 'dropped'))
+);
+CREATE INDEX "enroll_course_status_idx"
+    ON "catalog_enrollment" ("course_id", "status");
+</code></pre>
+</div>
+
+<p>Now the duplicate case fails loudly, which is what you want:</p>
+
+<div class="code" data-file="terminal" data-lang="text">
+<pre><code class="language-text">django.db.utils.IntegrityError: UNIQUE constraint failed:
+    catalog_enrollment.student_id, catalog_enrollment.course_id
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The error you will actually hit</p>
+  <p><code>IntegrityError: UNIQUE constraint failed</code> (SQLite) or <code>duplicate key value violates unique constraint "unique_student_course"</code> (PostgreSQL) means the database refused a second identical row. The mistake is not the constraint; it is code that checked "is this student enrolled?" and then inserted without handling the window between the check and the insert. Catch <code>IntegrityError</code> around the write, or use <code>get_or_create()</code>, and never wrap the whole view in a bare <code>except Exception</code> to silence it.</p>
+</div>
+
+<p>One more trap: <code>Model.save()</code> does <strong>not</strong> call <code>full_clean()</code>. Model-level <code>clean()</code> methods and <code>validators</code> run only when you call them — from a <code>ModelForm</code>, from the admin, or explicitly. Constraints are different: they run in the database on every write. That is the distinction worth memorising: <em>validators are advice, constraints are law</em>.</p>
+
+<h2>Changing a populated table without losing data</h2>
+
+<p>Adding an empty table is easy. Adding a <strong>non-nullable column to a table that already has rows</strong> is the migration that takes down production, because the database has to put something in the new column for every existing row, and "nothing" is not an option. The safe pattern has three steps, and you should be able to recite it.</p>
+
+<ol>
+  <li><strong>Add the field nullable</strong> (or with a default), migrate, deploy. Old code keeps running.</li>
+  <li><strong>Backfill</strong> with a data migration or a management command. Nothing is required yet.</li>
+  <li><strong>Make it required</strong> in a second migration, deploy, and only then remove the default.</li>
+</ol>
+
+<p>Here is the pattern on a real change: giving every existing enrolment a status. Step one, the schema change:</p>
+
+<div class="code" data-file="catalog/models.py (step 1)" data-lang="python">
+<pre><code class="language-python">status = models.CharField(
+    max_length=10,
+    choices=Status.choices,
+    default=Status.ENROLLED,
+)
+</code></pre>
+</div>
+
+<p>A default means the column can be added in one statement and every existing row gets <code>"enrolled"</code>. Django asks you to confirm the choice once:</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+# You are trying to add a non-nullable field 'status' to enrollment
+# without a default; we can't do that ...
+# 1) Provide a one-off default now
+# 2) Quit, and let me add a default in models.py
+</code></pre>
+</div>
+
+<p>If the correct value cannot be expressed as a constant — say, statuses that depend on a payment record — step two is a <strong>data migration</strong>: a migration that runs Python against the historical schema. Generate an empty one and write the function.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog --empty --name backfill_enrollment_status
+</code></pre>
+</div>
+
+<div class="code" data-file="catalog/migrations/0003_backfill_enrollment_status.py" data-lang="python">
+<pre><code class="language-python">from django.db import migrations
+
+
+def backfill_status(apps, schema_editor):
+    Enrollment = apps.get_model("catalog", "Enrollment")
+    Enrollment.objects.filter(status="").update(status="enrolled")
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("catalog", "0002_enrollment"),
+    ]
+
+    operations = [
+        migrations.RunPython(backfill_status, migrations.RunPython.noop),
+    ]
+</code></pre>
+</div>
+
+<p>Two details make that migration safe. It uses <code>apps.get_model()</code>, the historical model, not <code>from catalog.models import Enrollment</code> — importing the live model means the migration changes behaviour every time the model changes, which is how old migrations start failing on fresh databases. And it passes <code>migrations.RunPython.noop</code> as the reverse operation, so <code>migrate catalog 0002</code> is possible and simply does nothing.</p>
+
+<p>Step three is the migration that makes the column required. On a large table this is the moment to think about locking, which Chapter 18 covers with the expand/contract pattern. For now, the habit to build is simple: <strong>never let a single migration both change a column's type and backfill its data</strong>. One migration, one idea, so a failure has one cause.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Two commands that belong in CI</p>
+  <p><code>python manage.py makemigrations --check --dry-run</code> exits non-zero when a model change has no migration. It catches the "works on my machine because I ran makemigrations locally" bug before it reaches a deploy. Pair it with <code>python manage.py migrate --plan</code> in the release step so an operator sees what is about to run.</p>
+</div>
+
+<h2>Capacity is a race condition</h2>
+
+<p>Here is the enrolment rule in English: a student may hold a seat only if fewer than <code>capacity</code> students currently hold one. The naive implementation reads the count, compares it, then inserts:</p>
+
+<div class="code" data-file="catalog/views.py (wrong)" data-lang="python">
+<pre><code class="language-python">course = Course.objects.get(pk=pk)
+seated = course.enrollments.filter(status="enrolled").count()
+if seated &gt;= course.capacity:
+    messages.error(request, "This course is full.")
+else:
+    Enrollment.objects.create(student=request.user, course=course)
+</code></pre>
+</div>
+
+<p>That code is correct for one user and wrong for two. Both requests can execute the <code>count()</code> before either executes the <code>create()</code>, both see 29 of 30, and both insert. The database's unique constraint does not help, because the two rows are different students. The course now has 31 seats sold, and no error was logged anywhere.</p>
+
+<figure class="figure">
+<pre class="diagram">time ──────────────────────────────────────────────────────▶
+
+request A   read count = 29 ──┐
+                              │        insert A  ✓  (30)
+request B        read count = 29 ──┐
+                                   │   insert B  ✓  (31)
+
+Both saw "one seat left". Neither was wrong. The interleaving was.</pre>
+  <figcaption><b>Figure 2.</b> A read-modify-write race. It needs no malice and no unusual load — two clicks and a slow query are enough.</figcaption>
+</figure>
+
+<p>The fix is not a bigger <code>if</code>. It is to make the check and the write happen inside one <strong>transaction</strong>, and to <strong>lock</strong> the row the decision depends on. Django exposes this as <code>transaction.atomic()</code> plus <code>select_for_update()</code>, which compiles to <code>SELECT ... FOR UPDATE</code>.</p>
+
+<div class="code" data-file="catalog/services.py" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+
+from .models import Course, Enrollment
+
+
+class EnrollmentError(Exception):
+    """A business rule was violated. Safe to show to the user."""
+
+
+@transaction.atomic
+def enroll_student(*, student, course: Course) -&gt; Enrollment:
+    # Lock the course row first: every enrolment for this course now
+    # serialises behind this lock until the transaction commits.
+    locked = Course.objects.select_for_update().get(pk=course.pk)
+
+    existing = (
+        Enrollment.objects.filter(student=student, course=locked)
+        .exclude(status=Enrollment.Status.DROPPED)
+        .first()
+    )
+    if existing is not None:
+        raise EnrollmentError("You are already enrolled in this course.")
+
+    seated = locked.enrollments.filter(status=Enrollment.Status.ENROLLED).count()
+    if seated &gt;= locked.capacity:
+        raise EnrollmentError("This course is full.")
+
+    previous = Enrollment.objects.filter(student=student, course=locked).first()
+    if previous is not None:
+        # Re-enrolling after a drop: reuse the row so history is preserved.
+        previous.status = Enrollment.Status.ENROLLED
+        previous.save(update_fields=["status"])
+        return previous
+
+    return Enrollment.objects.create(student=student, course=locked)
+</code></pre>
+</div>
+
+<p>Read the order of operations carefully, because each one matters:</p>
+
+<ul>
+  <li>The lock is taken <strong>before</strong> the count. Taking it after would serialise the insert but not the decision.</li>
+  <li>The lock is on the <strong>course</strong>, not the enrolment, because the resource being consumed is the course's capacity. Locking a row that does not exist yet is impossible.</li>
+  <li>The whole function is one transaction. If the insert fails, the lock releases and the seat is not consumed.</li>
+  <li>Business failures raise <code>EnrollmentError</code>, not <code>ValidationError</code>, and the view translates them into messages. A service layer that returns <code>None</code> for failure forces every caller to guess.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why this is a no-op on SQLite</p>
+  <p>SQLite has no row-level locking and Django's SQLite backend has <code>has_select_for_update = False</code>, so <code>select_for_update()</code> is silently ignored — no error, no lock. You will still be correct locally, because SQLite serialises writers at the database level: only one write transaction can be open at a time. The pattern becomes load-bearing in Chapter 17, when the same code runs on PostgreSQL, where concurrent transactions are real and <code>SELECT ... FOR UPDATE</code> blocks the second reader until the first commits. Two consequences follow. First, test concurrency against the database you deploy on, not SQLite. Second, keep the transaction short: the lock is held until commit, and a slow email inside <code>enroll_student</code> would hold every other enrolment for the course behind it. Chapter 15 moves that email to a background task for exactly this reason.</p>
+</div>
+
+<p>Does this mean capacity must be enforced in application code? For this rule, yes. A <code>CheckConstraint</code> can compare columns within one row, but it cannot count rows in another table — no mainstream database allows a constraint that aggregates. The alternatives are a cached counter column updated with <code>F()</code> inside the same transaction, or <code>SERIALIZABLE</code> isolation with retries. Both are heavier than one row lock, and both are worth knowing about rather than using by default.</p>
+
+<h2>When to denormalise</h2>
+
+<p>Normalisation is the default because it removes the possibility of two rows disagreeing. Denormalisation is a deliberate exception, and it is only justified when a measurement shows the join is the bottleneck. The common case in CampusHub is a <code>seats_taken</code> counter on <code>Course</code>, maintained with an atomic increment instead of a <code>COUNT</code>:</p>
+
+<div class="code" data-file="catalog/services.py (denormalised variant)" data-lang="python">
+<pre><code class="language-python">from django.db.models import F
+
+Course.objects.filter(pk=course.pk).update(seats_taken=F("seats_taken") + 1)
+</code></pre>
+</div>
+
+<p><code>F()</code> pushes the addition into the <code>UPDATE</code> statement, so the database reads and writes the value atomically — this is the correct way to increment a counter and the wrong way is <code>course.seats_taken += 1; course.save()</code>. But a counter introduces a new obligation: every path that changes an enrolment must update it, including admin edits, data fixes and deletions. If one path forgets, the counter drifts and you have traded a join for a permanent inconsistency. Do not denormalise until Chapter 13 gives you a way to measure the difference.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Dropping a course should preserve the record instead of deleting the row. Write <code>drop_course(*, student, course)</code> in <code>catalog/services.py</code>. It must be idempotent (dropping twice is not an error), must not free a seat that was never taken, and must refuse to drop an enrolment that does not exist.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>Lock the course as well, because a drop changes the seat count and therefore races with an enrolment. Use a conditional <code>UPDATE</code> so two simultaneous drops cannot both "succeed" in a way that matters, and treat "already dropped" as success rather than failure.</p>
+    <div class="code" data-file="catalog/services.py" data-lang="python">
+<pre><code class="language-python">@transaction.atomic
+def drop_course(*, student, course: Course) -&gt; None:
+    locked = Course.objects.select_for_update().get(pk=course.pk)
+    enrollment = Enrollment.objects.filter(student=student, course=locked).first()
+    if enrollment is None:
+        raise EnrollmentError("You are not enrolled in this course.")
+    if enrollment.status == Enrollment.Status.DROPPED:
+        return
+    enrollment.status = Enrollment.Status.DROPPED
+    enrollment.save(update_fields=["status"])
+</code></pre>
+    </div>
+    <p>Notice that nothing here decrements a cached seat count, because there is no cached seat count. That is the cost of denormalisation made visible: the simple version stays simple only while the derived value stays derived.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="06">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A <code>Term</code> has courses, and <code>Course.term</code> uses <code>on_delete=models.PROTECT</code>. An administrator deletes a term that still has courses. What happens?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">The courses are deleted with the term</button>
+      <button type="button" class="quiz__opt" data-opt="b"><code>ProtectedError</code> is raised and nothing is deleted</button>
+      <button type="button" class="quiz__opt" data-opt="c">The courses' <code>term_id</code> is set to <code>NULL</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">The term is deleted and the courses become orphaned rows</button>
+    </div>
+    <p class="quiz__explain"><code>PROTECT</code> refuses the delete and raises <code>ProtectedError</code>, which is why it is the right default for reference data. <code>CASCADE</code> produces option A, <code>SET_NULL</code> produces C, and D describes <code>DO_NOTHING</code> on a database without foreign keys — a state you never want.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Which of these prevents a row with <code>status="banana"</code> from being written by <code>Enrollment.objects.filter(...).update(status="banana")</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a"><code>choices</code> on the field</button>
+      <button type="button" class="quiz__opt" data-opt="b">A <code>clean()</code> method on the model</button>
+      <button type="button" class="quiz__opt" data-opt="c">A custom form validator</button>
+      <button type="button" class="quiz__opt" data-opt="d">A <code>CheckConstraint</code> in <code>Meta.constraints</code></button>
+    </div>
+    <p class="quiz__explain">Only the database constraint runs on a bulk <code>update()</code>. <code>choices</code>, <code>clean()</code> and form validators are Python-level checks that <code>update()</code> never calls — one more reason constraints belong in the model: they survive every write path.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> Why must <code>select_for_update()</code> run inside <code>transaction.atomic()</code>?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">A row lock is released when its transaction ends; without a transaction it would be meaningless</button>
+      <button type="button" class="quiz__opt" data-opt="b">Otherwise Django refuses to compile the query</button>
+      <button type="button" class="quiz__opt" data-opt="c">It makes the query faster by using an index</button>
+      <button type="button" class="quiz__opt" data-opt="d">It is required for SQLite compatibility</button>
+    </div>
+    <p class="quiz__explain">Locks have transactional lifetime. Django raises <code>TransactionManagementError</code> when <code>select_for_update()</code> is used outside a transaction, because the lock would be taken and released in the same statement, protecting nothing. Option D is backwards: SQLite ignores the clause entirely.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> You must add a required <code>status</code> column to a table with two million rows in production. What is the safe order?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Add it non-nullable with a default, then backfill in the same migration</button>
+      <button type="button" class="quiz__opt" data-opt="b">Add it nullable, then immediately alter it to non-nullable</button>
+      <button type="button" class="quiz__opt" data-opt="c">Add it nullable or defaulted, deploy, backfill, then make it required</button>
+      <button type="button" class="quiz__opt" data-opt="d">Drop and recreate the table from a fixture</button>
+    </div>
+    <p class="quiz__explain">The three-step expand/backfill/contract order keeps the old code working at every deploy. Doing schema change and backfill in one migration (A) makes a partial failure ambiguous, and B fails on existing rows because they have no value yet.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>10–15 min</span></p>
+    <p>Add a <code>StudentProfile</code> model with a <code>OneToOneField</code> to <code>settings.AUTH_USER_MODEL</code> (<code>related_name="profile"</code>), a <code>year</code> positive integer, and a <code>pronouns</code> field that may be blank. Generate the migration, apply it, then fetch a user and their profile in one query with <code>select_related</code>. Confirm the query count with <code>assertNumQueries</code> in a shell or test.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>30–45 min</span></p>
+    <p>Implement waitlisting. When <code>enroll_student</code> finds the course full, it should create the enrolment with <code>status=WAITLISTED</code> instead of raising, and return it. Then extend <code>drop_course</code> to promote the oldest waitlisted student to <code>ENROLLED</code> inside the same transaction, and return that promoted enrolment so the caller can email them. Everything must stay inside the course lock — think about why promoting from outside it would reintroduce the race.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>1–2 h</span></p>
+    <p>Write an architecture decision record — one page, in <code>docs/adr/0001-capacity-enforcement.md</code> — choosing between (a) the row-lock service, (b) a cached counter with <code>F()</code>, and (c) <code>SERIALIZABLE</code> isolation with retry. State the invariants each option guarantees, the failure mode of each, and which you would ship for a real registrar's office. Then write the test you would use to prove your choice, and note which database it must run against.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v0.6</h2>
+  <p class="build__tag">campus_hub → catalog/models.py, catalog/services.py, catalog/admin.py, catalog/management/commands/enroll_demo_students.py</p>
+
+  <p>This version adds the enrolment entity, the constraints that protect it, one service function that owns every write to it, and an admin inline so you can see a roster. No view changes yet — Chapter 7 builds the interface.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Add the model and the accessor</p>
+      <p>Append <code>Enrollment</code> to <code>catalog/models.py</code> exactly as shown above, and add the <code>students</code> many-to-many field to <code>Course</code>. Then generate and inspect the migration.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py makemigrations catalog
+python manage.py showmigrations catalog        # newest number, e.g. 0002
+python manage.py sqlmigrate catalog 0002       # substitute your number
+python manage.py migrate
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Put every write behind the service</p>
+      <p>Create <code>catalog/services.py</code> with the code from the capacity section, including <code>drop_course</code>. Views, commands and the admin will call it; nothing else calls <code>Enrollment.objects.create()</code>.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Register an inline roster in the admin</p>
+      <p>Replace <code>catalog/admin.py</code>. Keep any filters or search fields you added in Chapter 4; the important additions are the inline and the annotated seat count, which avoids one query per row.</p>
+      <div class="code" data-file="catalog/admin.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import admin
+from django.db.models import Count, Q
+
+from .models import Course, Department, Enrollment, Term
+
+
+class EnrollmentInline(admin.TabularInline):
+    model = Enrollment
+    extra = 0
+    autocomplete_fields = ["student"]
+    readonly_fields = ["enrolled_at"]
+
+
+@admin.register(Course)
+class CourseAdmin(admin.ModelAdmin):
+    list_display = ("code", "title", "term", "seats_taken", "capacity", "is_published")
+    list_filter = ("term", "department", "is_published")
+    search_fields = ("code", "title")
+    inlines = [EnrollmentInline]
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .select_related("term", "department")
+            .annotate(
+                seated=Count(
+                    "enrollments",
+                    filter=Q(enrollments__status=Enrollment.Status.ENROLLED),
+                )
+            )
+        )
+
+    @admin.display(description="Seats taken", ordering="seated")
+    def seats_taken(self, obj):
+        return f"{obj.seated}/{obj.capacity}"
+
+
+admin.site.register(Department)
+admin.site.register(Term)
+admin.site.register(Enrollment)
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Add the demo command</p>
+      <p>The command is deliberately idempotent: running it twice must not create duplicate enrolments or crash on the unique constraint.</p>
+      <div class="code" data-file="catalog/management/commands/enroll_demo_students.py" data-lang="python">
+<pre><code class="language-python">from django.contrib.auth import get_user_model
+from django.core.management.base import BaseCommand
+
+from catalog.models import Course
+from catalog.services import EnrollmentError, enroll_student
+
+
+class Command(BaseCommand):
+    help = "Create demo students and enrol them in a published course."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--count", type=int, default=5)
+        parser.add_argument("--course", dest="course_code", default=None)
+
+    def handle(self, *args, **options):
+        User = get_user_model()
+        courses = Course.objects.filter(is_published=True).order_by("code")
+        if options["course_code"]:
+            courses = courses.filter(code=options["course_code"])
+
+        course = courses.first()
+        if course is None:
+            self.stderr.write("No published course found. Run seed_catalog first.")
+            return
+
+        created = 0
+        for index in range(1, options["count"] + 1):
+            username = f"demo{index:02d}"
+            student, _ = User.objects.get_or_create(
+                username=username,
+                defaults={"email": f"{username}@example.edu"},
+            )
+            try:
+                enroll_student(student=student, course=course)
+            except EnrollmentError as exc:
+                self.stdout.write(f"{username}: {exc}")
+            else:
+                created += 1
+
+        self.stdout.write(
+            self.style.SUCCESS(f"{created} enrolment(s) created for {course.code}")
+        )
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Verify, then commit</p>
+      <p>Run the command twice. The first run seats five students; the second reports five "already enrolled" lines and creates nothing. Then drop one and re-enrol to confirm the row is reused rather than duplicated.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py enroll_demo_students --count 5
+python manage.py enroll_demo_students --count 5      # 0 created, 5 already enrolled
+
+python manage.py shell
+&gt;&gt;&gt; from catalog.models import Course, Enrollment
+&gt;&gt;&gt; course = Course.objects.first()
+&gt;&gt;&gt; course.enrollments.count(), course.students.count()
+(5, 5)
+&gt;&gt;&gt; course.enrollments.filter(status="enrolled").count()
+5
+&gt;&gt;&gt; course.students.add(course.enrollments.first().student)
+AttributeError: Cannot use add() on a ManyToManyField which specifies an
+intermediary model. Use catalog.Enrollment's manager instead.
+
+python manage.py makemigrations --check --dry-run   # no pending changes
+git add -A
+git commit -m "ch06: Enrollment model, constraints and atomic enrolment service"
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v0.6:</strong> the unique constraint rejects a duplicate enrolment; <code>select_for_update()</code> appears in exactly one function; the admin shows a roster and a seat count without N+1 queries; the command is safe to run twice. Write one line in <code>NOTES.md</code> recording which <code>on_delete</code> you chose for each foreign key and why.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/models/">Django docs — Models</a> — the reference for fields, relationships and <code>Meta</code> options.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/constraints/">Django docs — Constraints reference</a> — every constraint Django can express, with the exact keyword names for 5.2.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/transactions/">Django docs — Database transactions</a> — read before you use <code>atomic</code> around anything slow.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/models/querysets/#select-for-update">Django docs — <code>select_for_update()</code></a> — including the backend support table that explains the SQLite caveat.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/migrations/#data-migrations">Django docs — Data migrations</a> — the <code>apps.get_model()</code> rule and why it exists.</li>
+    <li><a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL docs — Explicit locking</a> — what <code>FOR UPDATE</code> actually acquires on the database you will deploy on.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="06-data-modelling-and-relationships">Mark chapter complete</button>
+</footer>

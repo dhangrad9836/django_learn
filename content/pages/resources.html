@@ -1,0 +1,254 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 8 · Reference <span class="dot"></span> <span>Keep this open</span></p>
+  <h1>Resources &amp; interview preparation</h1>
+  <p class="lede">A curated reading list beats a search engine, and interview preparation is not trivia: it is the ability to explain decisions you have already made in code. This page is the short list — official sources first, opinions second.</p>
+  <ul class="meta-row">
+    <li>Reference</li>
+    <li>Bookmark this</li>
+    <li>Updated for Django 5.2</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What this page is for</h2>
+  <ul>
+    <li>Take you from a question to an authoritative answer without landing on a three-year-old blog post.</li>
+    <li>Point at the exact documentation sections worth reading, in the order you will need them.</li>
+    <li>Prepare you for the five-stage interview loop using the work you have already shipped.</li>
+  </ul>
+</section>
+
+<h2>The only documentation you need, in order</h2>
+
+<p>Django's docs have four sections and most beginners read the wrong one. Learn the distinction once:</p>
+
+<table>
+  <thead>
+    <tr><th>Section</th><th>What it is</th><th>Open it when</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="https://docs.djangoproject.com/en/5.2/topics/">Topics</a></td><td>Conceptual guides to the ORM, templates, auth, caching.</td><td>Learning a subsystem, or you need the model behind an API.</td></tr>
+    <tr><td><a href="https://docs.djangoproject.com/en/5.2/ref/">Reference</a></td><td>Exhaustive API listings: every field option, setting, signature.</td><td>You know the name and need its exact arguments. Bookmark this one.</td></tr>
+    <tr><td><a href="https://docs.djangoproject.com/en/5.2/howto/">How-to</a></td><td>Recipes for a concrete outcome, in order.</td><td>You have a task: custom admin, management command, deployment.</td></tr>
+    <tr><td><a href="https://docs.djangoproject.com/en/5.2/releases/">Release notes</a></td><td>What changed, what is deprecated, how to upgrade.</td><td>Before every upgrade — and once per release as a habit.</td></tr>
+  </tbody>
+</table>
+
+<p>The six other sources you will actually use:</p>
+
+<ul>
+  <li><a href="https://docs.python.org/3/">Python docs</a> — <code>pathlib</code>, <code>datetime</code>, <code>json</code>, <code>logging</code>, <code>unittest.mock</code>. Half of Django's "magic" is the standard library.</li>
+  <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP">MDN HTTP</a> — headers, status codes, caching, cookies. When the browser behaves strangely, look here before Django.</li>
+  <li><a href="https://www.postgresql.org/docs/current/">PostgreSQL docs</a> — the tutorial and <code>EXPLAIN</code>. You meet both in Chapter 13 and in every performance interview.</li>
+  <li><a href="https://www.django-rest-framework.org/">Django REST Framework</a> — read authentication, permissions, then serializers.</li>
+  <li><a href="https://docs.celeryq.dev/en/stable/">Celery</a> — "Tasks" and "Routing Tasks" carry Chapter 15; the rest is operations.</li>
+  <li><a href="https://docs.docker.com/">Docker</a> — the get-started path and the Dockerfile reference, which Chapter 17 assumes you can read line by line.</li>
+</ul>
+
+<div class="callout callout--tip">
+  <p class="callout__title">Pin the version in the URL</p>
+  <p>Read <code>docs.djangoproject.com/en/5.2/…</code>, never <code>/en/stable/…</code>. The stable URL follows the newest feature release, so a 6.1 page can describe behaviour your 5.2 project does not have.</p>
+</div>
+
+<h2>Books worth the money</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Django practice</p>
+    <h3>Two Scoops of Django 3.x</h3>
+    <p>Daniel Roy Greenfeld and Audrey Roy Greenfeld. Opinions on layout, settings, models and forms for Chapters 4–11. Disagree deliberately and write down why.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Django performance</p>
+    <h3>High Performance Django</h3>
+    <p>Peter Baumgartner and Yann Malet. Dated APIs, correct method: measure, find the query, fix the query, cache last. Read beside Chapter 13.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Django depth</p>
+    <h3>Django in Action</h3>
+    <p>Christopher Trudeau. A modern project-based treatment with a second explanation of forms, testing and deployment when a chapter does not click.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Design</p>
+    <h3>Refactoring, 2nd edition</h3>
+    <p>Martin Fowler. Chapter 10 teaches you to test; this teaches you what to do when the tests pass and the code is still wrong. Use the catalogue, not the whole book.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Systems</p>
+    <h3>Designing Data-Intensive Applications</h3>
+    <p>Martin Kleppmann. Turns "I used PostgreSQL" into "I understand why this index made the query forty times faster". Chapters 1–3 before Chapter 13.</p>
+  </div>
+</div>
+
+<h2>Courses and videos</h2>
+
+<ul>
+  <li><a href="https://tutorial.djangogirls.org/">Django Girls tutorial</a> — a gentler first pass through a deployed app. Use it if a chapter moves too fast.</li>
+  <li><a href="https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Server-side/Django">MDN's Django tutorial</a> — the same material more formally, with strong coverage of the surrounding web platform.</li>
+  <li><a href="https://adamj.eu/">Adam Johnson</a> — the best ongoing Django writing, especially testing, ORM behaviour and upgrades.</li>
+  <li><a href="https://www.youtube.com/@DjangoConUS">DjangoCon talks</a> — twenty to forty minutes each, and where production war stories live. Two per module.</li>
+  <li><a href="https://testdriven.io/">TestDriven.io</a> — maintained long-form tutorials on Django, Docker and Celery, useful for the capstones.</li>
+</ul>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Date every answer you copy</p>
+  <p>An accepted 2017 answer may tell you to use <code>ugettext_lazy</code>, <code>url()</code> or <code>MIDDLEWARE_CLASSES</code> — all removed. Check the date and the Django version before applying anything. Official docs win every disagreement.</p>
+</div>
+
+<h2>Communities and where to ask</h2>
+
+<p>Start where the framework's own developers answer.</p>
+
+<table>
+  <thead>
+    <tr><th>Place</th><th>Best for</th><th>Etiquette</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="https://forum.djangoproject.com/">Django Forum</a></td><td>Design questions and "is this intended".</td><td>Search first; descriptive title; mark the solution.</td></tr>
+    <tr><td><a href="https://chat.djangoproject.com/">Django Discord</a></td><td>Quick blockers and environment failures.</td><td>Command, full traceback and Python version in one message.</td></tr>
+    <tr><td><a href="https://stackoverflow.com/questions/tagged/django">Stack Overflow, <code>django</code></a></td><td>Specific, reproducible errors.</td><td>Minimal reproducible example, or it gets closed.</td></tr>
+    <tr><td><a href="https://groups.google.com/g/django-developers">django-developers</a></td><td>Framework development and proposals.</td><td>Read for a month before posting; it is about Django, not your app.</td></tr>
+    <tr><td><a href="https://pythondiscord.com/">Python Discord</a></td><td>Python questions that are not Django-specific.</td><td>Evidence, not narrative.</td></tr>
+  </tbody>
+</table>
+
+<p>In person, <a href="https://us.pycon.org/">PyCon US</a> and regional DjangoCons are where hiring happens informally.</p>
+
+<h2>Open source worth reading</h2>
+
+<p>A well-maintained package is the fastest route from "I use Django" to "I can design a Django library". One module per sitting.</p>
+
+<ul>
+  <li><a href="https://github.com/carltongibson/django-filter">django-filter</a> — watch how a <code>FilterSet</code> turns query parameters into a validated QuerySet using declarative metadata. That is the pattern behind every good extension.</li>
+  <li><a href="https://github.com/pennersr/django-allauth">django-allauth</a> — watch adapters and settings keep a large opinionated package configurable without forking. Chapter 9 is the small version of this.</li>
+  <li><a href="https://github.com/tfranzel/drf-spectacular">drf-spectacular</a> — watch it derive an OpenAPI schema by introspecting DRF instead of asking you to describe everything twice.</li>
+</ul>
+
+<div class="callout callout--deep">
+  <p class="callout__title">The habit that reads as seniority</p>
+  <p>When a behaviour confuses you, read the installed source in <code>.venv/lib/python3.12/site-packages/</code>. Django is readable Python: <code>django/db/models/query.py</code> shows when a QuerySet hits the database, and answering from source rather than a blog post is the most reliable interview signal.</p>
+</div>
+
+<h2>The interview loop for Django roles</h2>
+
+<table>
+  <thead>
+    <tr><th>Stage</th><th>What is assessed</th><th>What to bring from this course</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Recruiter screen</td><td>Motivation, timeline, salary band, right to work.</td><td>Two sentences on CampusHub and one capstone.</td></tr>
+    <tr><td>Take-home</td><td>Can you scope, test and document without supervision?</td><td>Your Chapter 10 suite and the playbook below.</td></tr>
+    <tr><td>Technical</td><td>Python fluency, ORM reasoning, debugging aloud.</td><td>Chapters 5, 10 and 12 — the N+1 and IDOR stories.</td></tr>
+    <tr><td>System design</td><td>Data model, boundaries, failure modes, trade-offs.</td><td>Chapters 13, 15, 17, 18 and your capstone ADR.</td></tr>
+    <tr><td>Behavioural</td><td>Ownership, disagreement, learning from failure.</td><td>A Chapter 18 postmortem and one deliberate refactor.</td></tr>
+  </tbody>
+</table>
+
+<h2>25 questions you should be able to answer</h2>
+
+<p>Each cue is the shape of an answer, not a script: expand any of them into ninety seconds using your own code.</p>
+
+<h3>Python</h3>
+<ol>
+  <li>List versus tuple? — Mutability, and therefore hashability: only a tuple can be a dict key.</li>
+  <li>What do <code>*args</code> and <code>**kwargs</code> do? — Positional and keyword catch-alls, as used by decorators such as <code>login_required</code>.</li>
+  <li>When does <code>__exit__</code> run? — On success and on exception, which is why <code>transaction.atomic</code> rolls back.</li>
+  <li><code>is</code> versus <code>==</code>? — Identity versus equality; <code>is None</code> works because None is a singleton.</li>
+</ol>
+
+<h3>Django fundamentals</h3>
+<ol start="5">
+  <li>Request to view? — WSGI handler, middleware chain, URL resolver, view, then back out through middleware.</li>
+  <li>MVT versus MVC? — Django's template is the view and its view is the controller; only the names differ.</li>
+  <li><code>null=True</code> versus <code>blank=True</code>? — Database NULL versus form-level emptiness. Independent.</li>
+  <li><code>makemigrations</code> versus <code>migrate</code>? — Generate files from model changes versus apply them to a database.</li>
+  <li>Why is a QuerySet lazy? — It builds SQL without running it; iteration, <code>len()</code>, <code>list()</code> and <code>bool()</code> evaluate it.</li>
+</ol>
+
+<h3>ORM and database</h3>
+<ol start="10">
+  <li>How do you find an N+1? — Count queries with the debug toolbar or <code>assertNumQueries</code>, then fix the access pattern.</li>
+  <li><code>select_related</code> versus <code>prefetch_related</code>? — A SQL JOIN for forward FKs versus a second query joined in Python for many-to-many and reverse relations.</li>
+  <li>What is <code>F()</code> for? — Referencing a column inside the database so increments are atomic: <code>F("seats") - 1</code> is not a Python read-modify-write.</li>
+  <li>Uniqueness across two columns? — <code>UniqueConstraint(fields=["student", "course"])</code> in <code>Meta.constraints</code>.</li>
+  <li>When is <code>select_for_update</code> required? — When two transactions could act on the same row, such as the last seat; it locks until commit.</li>
+</ol>
+
+<h3>Security</h3>
+<ol start="15">
+  <li>How does CSRF protection work? — A session-tied token, checked by middleware on unsafe methods, so a forged POST is rejected before your view runs.</li>
+  <li>Why is <code>|safe</code> dangerous? — It disables autoescaping, turning user HTML into executable script. Use it only on your own output.</li>
+  <li>What is IDOR and how do you stop it? — Fetching by a user-supplied id without an ownership check. Scope querysets to <code>request.user</code> and return 404 for other people's objects.</li>
+  <li>What changes at <code>DEBUG=False</code>? — No tracebacks, enforced <code>ALLOWED_HOSTS</code>, static served elsewhere, and your own 404/500 templates.</li>
+</ol>
+
+<h3>APIs</h3>
+<ol start="19">
+  <li>Session versus token auth? — Cookies with CSRF for same-origin browsers; an <code>Authorization</code> header for mobile and third-party clients.</li>
+  <li>PUT versus PATCH? — Full replacement versus partial update. Both idempotent; a repeated PATCH must not double-apply an increment.</li>
+  <li>Status code for validation errors? — 400 with a field-keyed body, documented in your schema. Consistency matters more than the debate.</li>
+</ol>
+
+<h3>Operations</h3>
+<ol start="22">
+  <li>Why not run migrations in the container entrypoint? — Replicas race, there is no single release boundary, and a failure leaves a half-started fleet.</li>
+  <li>How do you deploy without downtime? — Rolling replacement behind a health check, with expand/contract migrations so old and new code share a schema.</li>
+  <li>What do you monitor first? — p95 latency, error rate, queue depth, database connections, and one business metric.</li>
+  <li>How do you roll back? — Redeploy the previous image tag, which only works if the last migration was backward compatible.</li>
+</ol>
+
+<h2>The take-home assignment playbook</h2>
+
+<p>Take-homes are judged in the first ninety seconds: README, commit history, tests. Everything else is confirmation.</p>
+
+<ol>
+  <li>Read the brief twice and turn it into a requirements checklist. Most rejections are missing requirements, not bad code.</li>
+  <li>Timebox the scope before writing code, and list what you will not build under "Not done".</li>
+  <li>Commit in small, honest steps. A single "solution" commit tells the reviewer nothing.</li>
+  <li>Write the README first: what it does, how to run it in three commands, decisions, next steps.</li>
+  <li>Make the happy path work end to end before adding anything clever.</li>
+  <li>Test the behaviour the brief names, plus one failure case: permissions, invalid input or an empty state.</li>
+  <li>Handle the empty database; a fresh install must not return 500.</li>
+  <li>Run a clean-clone check: delete the virtualenv, follow your own README, confirm it starts.</li>
+  <li>Ship <code>.env.example</code> and never a real secret. A committed key is an instant rejection.</li>
+  <li>Submit early, then send one paragraph on what you would improve with another day. That is judgement, not apology.</li>
+</ol>
+
+<h2>Salary and negotiation, briefly</h2>
+
+<p>Bands vary too much by city, sector and year for a number here to be honest. Three tactics that hold anywhere:</p>
+
+<ul>
+  <li><strong>Ask for the band in the first call.</strong> "What range is budgeted for this level?" is professional and saves both sides a loop.</li>
+  <li><strong>Negotiate the package, not just the base.</strong> Learning budget, remote days, on-call pay and review timing often move more easily than salary.</li>
+  <li><strong>Never accept on the call.</strong> Ask for the written offer and 48 hours. Reading before agreeing is normal.</li>
+</ul>
+
+<p>On disclosure: defer a number until you know the scope, but do not refuse — ask to see the responsibilities first, then give a researched range.</p>
+
+<h2>Staying current</h2>
+
+<p>Django ships a feature release roughly every eight months and an LTS every two years: slow enough to follow, fast enough that a three-year-old tutorial is stale.</p>
+
+<ul>
+  <li>The <a href="https://www.djangoproject.com/weblog/">Django weblog</a> for release announcements, which are short enough to read in full.</li>
+  <li><a href="https://docs.djangoproject.com/en/5.2/releases/">Release notes</a> per version; read "Backwards incompatible changes" and "Features deprecated" first, because those touch code you already wrote.</li>
+  <li>The <a href="https://docs.djangoproject.com/en/5.2/internals/deprecation/">deprecation timeline</a>, so upgrades stay routine instead of becoming emergencies.</li>
+  <li><code>manage.py check --deploy</code> and the <a href="https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/">deployment checklist</a> before every release. Both are maintained by the framework.</li>
+</ul>
+
+<p>5.2 is a sound production default: security fixes through April 2028. The rule is not "always LTS" — know your version and put an upgrade date on the calendar.</p>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.djangoproject.com/en/5.2/">Django documentation, 5.2</a> — pin it in your browser bar.</li>
+    <li><a href="https://www.djangoproject.com/community/">Django community</a> — forum, Discord, mailing lists, local meetups.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/faq/">Django FAQ</a> — short, and answers several interview questions verbatim.</li>
+    <li><a href="https://github.com/django/django">django/django</a> — read a small module, then its test, then the changelog.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Bookmark the reference section of the Django docs. You will open it more than any other page in your career.</p>
+</footer>

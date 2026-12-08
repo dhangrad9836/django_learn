@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Page not found · CS 493</title>
+  <meta name="robots" content="noindex" />
+  <script>
+    // Hash-routed site: send unknown paths to the syllabus.
+    // "/repo/mistake" -> "/repo/", "/mistake" -> "/".
+    (function () {
+      var seg = location.pathname.split("/").filter(Boolean);
+      var root = seg.length > 1 ? "/" + seg[0] + "/" : "/";
+      location.replace(root + "#/p/syllabus");
+    })();
+  </script>
+  <style>
+    body { font: 16px/1.6 system-ui, sans-serif; margin: 4rem auto; max-width: 40ch; color: #131a18; background: #faf8f3; }
+    a { color: #0b6b45; }
+  </style>
+</head>
+<body>
+  <h1>Page not found</h1>
+  <p>That address is not part of the course. <a href="./#/p/syllabus">Continue to the syllabus</a>.</p>
+</body>
+</html>

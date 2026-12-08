@@ -1,0 +1,522 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 7 · Capstones <span class="dot"></span> <span>Week 12</span></p>
+  <h1>Tutorly: a multi-tenant tutoring marketplace</h1>
+  <p class="lede">Three tutoring companies will run on the software you write, and none of them may ever see another's students, bookings or revenue. You will build the tenancy boundary, the scheduling rules, a Stripe Checkout flow whose webhook survives duplicate delivery, and an API a mobile client can actually use. This is the capstone that proves you can be trusted with other people's data and other people's money.</p>
+  <ul class="meta-row">
+    <li>Capstone 1</li>
+    <li>3 weeks</li>
+    <li>Advanced</li>
+    <li>Portfolio-grade</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>What you will demonstrate</h2>
+  <p>This capstone is assessed on working software and the reasoning behind it. By the end you will have shown that you can:</p>
+  <ul>
+    <li>Enforce a tenant boundary in the data layer, not in a handful of carefully written views.</li>
+    <li>Model roles as rows in a join table, and derive every permission from them.</li>
+    <li>Integrate a payment provider without trusting the browser, the redirect, or the network.</li>
+    <li>Make a webhook handler idempotent and prove it with a test that delivers the same event twice.</li>
+    <li>Prevent double booking under concurrency with a database constraint, not a Python <code>if</code>.</li>
+    <li>Ship a versioned REST API with scoped querysets, documented permissions and pagination.</li>
+    <li>Produce a payout report whose numbers reconcile against the payment records.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapters <a href="#/c/14-rest-apis-with-drf">14</a> (DRF), <a href="#/c/15-background-jobs-with-celery">15</a> (Celery) and <a href="#/c/17-deployment-with-docker">17</a> (Docker) complete, CampusHub v1.7 running.</li>
+    <li>Read <a href="#/p/capstone-rubric">the rubric</a> first. It defines what "production-grade" means here, and the demo script you will be graded against.</li>
+    <li>A Stripe account in <strong>test mode</strong> and the Stripe CLI installed (<code>stripe login</code>, then <code>stripe listen --forward-to localhost:8000/stripe/webhook/</code>).</li>
+    <li><code>pip install "django~=5.2" djangorestframework stripe django-environ psycopg[binary]</code> in a fresh virtual environment.</li>
+  </ul>
+</section>
+
+<h2>Scenario</h2>
+
+<p>Tutorly is sold to tutoring companies, not to individual tutors. Each company — an <strong>organisation</strong> — signs up, invites its staff, publishes a catalogue of subjects, and lets its tutors publish bookable time slots. Students book and pay for slots through the company's branded page. The company takes the money, pays its tutors, and keeps a margin.</p>
+
+<p>The commercial requirement that shapes every technical decision is simple: <strong>organisations are competitors</strong>. Two companies on the same platform may tutor the same subject in the same city, and a bug that shows one company's student list to another is not a cosmetic defect — it is a breach that ends the product. Treat the tenant boundary as the primary feature, not as a filter you add at the end.</p>
+
+<p>There are four roles, and they are scoped to an organisation, never global:</p>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Owner</p>
+    <h3>Runs the business</h3>
+    <p>Billing, payout reports, staff invitations, all bookings. Exactly one owner per organisation at signup; the role can be transferred but never duplicated silently.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Admin</p>
+    <h3>Runs the schedule</h3>
+    <p>Creates subjects, manages tutors and students, resolves cancellations. Cannot read payout totals or change billing details.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Tutor</p>
+    <h3>Delivers the lessons</h3>
+    <p>Owns their availability and sees only their own bookings. Can mark a lesson complete, which is what releases their payout line.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Student</p>
+    <h3>Books and pays</h3>
+    <p>Sees only their own bookings and invoices, and only the catalogue of the organisation they booked with.</p>
+  </div>
+</div>
+
+<h2>User stories</h2>
+
+<p>Priority is fixed before you write code, because the fastest way to fail this capstone is to build all of it badly. <span class="pill pill--green">MUST</span> stories are the acceptance criteria; <span class="pill pill--amber">SHOULD</span> stories are expected of a good submission; <span class="pill pill--violet">COULD</span> stories are stretch work that must not delay the musts.</p>
+
+<table>
+  <thead>
+    <tr><th>Priority</th><th>As a…</th><th>I want to…</th><th>So that…</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>visitor</td><td>create an organisation and become its owner</td><td>the company can start operating</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>owner</td><td>invite a tutor by email and assign a role</td><td>staff can work without sharing passwords</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>admin</td><td>publish subjects with a price</td><td>students know what they can book</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>tutor</td><td>publish availability slots</td><td>students can book time</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>student</td><td>pay for a slot with a card</td><td>the booking is confirmed and invoiced</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>owner</td><td>see a payout report per tutor</td><td>I can pay people correctly</td></tr>
+    <tr><td><span class="pill pill--green">MUST</span></td><td>any member</td><td>never see another organisation's data</td><td>the platform is safe to sell</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>student</td><td>cancel a booking inside a refund window</td><td>plans can change</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>mobile client</td><td>list and create bookings over an API</td><td>we can ship an app without duplicating logic</td></tr>
+    <tr><td><span class="pill pill--amber">SHOULD</span></td><td>admin</td><td>reschedule a booking</td><td>mistakes are recoverable</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>tutor</td><td>set recurring weekly availability</td><td>I do not re-enter the same slots</td></tr>
+    <tr><td><span class="pill pill--violet">COULD</span></td><td>student</td><td>receive an emailed receipt and reminder</td><td>I have a record and do not forget</td></tr>
+  </tbody>
+</table>
+
+<h2>Non-goals</h2>
+
+<p>Write these into your README before Week 1. Scope control is graded implicitly: a finished narrow system scores higher than an unfinished broad one.</p>
+
+<ul>
+  <li><strong>No video calling.</strong> Lessons happen elsewhere; you store a meeting URL string at most.</li>
+  <li><strong>No tutor marketplace search.</strong> Students arrive through an organisation's link, not a global directory.</li>
+  <li><strong>No real money.</strong> Stripe test mode only. The repository must contain no live keys, no customer data and no <code>sk_live_</code> string.</li>
+  <li><strong>No custom payment UI.</strong> Stripe Checkout hosts the card form; you never handle a card number.</li>
+  <li><strong>No mobile app.</strong> You produce the API and a documented contract; a client is out of scope.</li>
+  <li><strong>No multi-currency.</strong> One currency per organisation, chosen at signup.</li>
+</ul>
+
+<h2>Architecture</h2>
+
+<figure class="figure">
+<pre class="diagram">  browser / mobile client
+          │  session cookie or DRF token
+          ▼
+  ┌───────────────────────────────────────────────┐
+  │ Django                                        │
+  │  TenantMiddleware ──▶ contextvar(current_org) │
+  │        │                                      │
+  │        ▼                                      │
+  │  view / DRF viewset ──▶ TenantManager         │
+  │        │                   │ filters org_id   │
+  │        ▼                   ▼                  │
+  │  services (atomic) ──▶ PostgreSQL             │
+  └───────────┬───────────────────────────────────┘
+              │ transaction.on_commit
+              ▼
+        Celery worker ──▶ email, invoice PDF
+              ▲
+              │ webhook (signature verified, idempotent)
+        Stripe ─┘</pre>
+  <figcaption><b>Figure 1.</b> The tenant context is established once per request and enforced by the manager, so a view cannot accidentally query across organisations.</figcaption>
+</figure>
+
+<p>Six decisions define the system. Each names the alternative you rejected, because that is what an interviewer will ask about.</p>
+
+<ol>
+  <li><strong>Shared schema with an enforced <code>organization_id</code>.</strong> One database, one set of migrations, every tenant-owned row carries the organisation. Rejected: schema-per-tenant (via <code>django-tenants</code>) — strong isolation, but migrations run N times, connection routing is per-request state, and cross-tenant reporting becomes a separate service. At three tenants the operational cost buys nothing.</li>
+  <li><strong>Authorisation from <code>Membership</code> rows, not Django groups.</strong> Rejected: <code>django.contrib.auth</code> groups and global permissions — a group is global, so "admin" in one organisation would mean admin everywhere unless every check also filtered by tenant.</li>
+  <li><strong>Stripe is the source of truth for money; the database is a projection.</strong> Your <code>Payment</code> row is written by the webhook, never by the redirect. Rejected: trusting <code>success_url</code> — the user can close the tab, replay the URL, or never return, and the request is trivially forgeable.</li>
+  <li><strong>An idempotency ledger (<code>StripeEvent</code>) in front of every side effect.</strong> Rejected: assuming one delivery per event — Stripe delivers at least once, and retries for up to three days.</li>
+  <li><strong>Money stored as integer minor units.</strong> <code>amount_cents = 4500</code> means £45.00. Rejected: floats — <code>0.1 + 0.2</code> is not <code>0.3</code>, and rounding errors in a payout report are indistinguishable from fraud.</li>
+  <li><strong>Cross-tenant access returns 404, not 403.</strong> Rejected: 403 — "forbidden" confirms the object exists, which is an enumeration oracle across tenants.</li>
+</ol>
+
+<h2>Data model</h2>
+
+<p>Nine models. The <code>organization</code> foreign key is the tenancy boundary; if a model holds customer data and lacks it, that is a bug, not a style choice.</p>
+
+<table>
+  <thead>
+    <tr><th>Model</th><th>Key fields</th><th>Why it exists</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>Organization</code></td><td><code>name</code>, <code>slug</code> (unique), <code>stripe_customer_id</code>, <code>currency</code>, <code>created_at</code></td><td>The tenant. Every scoped query starts here.</td></tr>
+    <tr><td><code>Membership</code></td><td><code>user</code>, <code>organization</code>, <code>role</code>, <code>status</code>, unique <code>(user, organization)</code></td><td>One person can belong to several organisations with different roles. Authorisation reads this row.</td></tr>
+    <tr><td><code>Subject</code></td><td><code>organization</code>, <code>name</code>, <code>slug</code>, <code>hourly_rate_cents</code>, unique <code>(organization, slug)</code></td><td>Per-tenant catalogue: two companies can both teach Calculus at different prices.</td></tr>
+    <tr><td><code>TutorProfile</code></td><td><code>membership</code> (one-to-one), <code>headline</code>, <code>bio</code>, <code>subjects</code> (M2M), <code>is_accepting_students</code></td><td>Tutor-specific attributes kept out of the auth user model.</td></tr>
+    <tr><td><code>AvailabilitySlot</code></td><td><code>organization</code>, <code>tutor</code>, <code>subject</code>, <code>starts_at</code>, <code>ends_at</code>, index <code>(tutor, starts_at)</code></td><td>The bookable unit. Duration is fixed at creation, so overlapping slots are a validation error.</td></tr>
+    <tr><td><code>Booking</code></td><td><code>organization</code>, <code>student</code>, <code>slot</code>, <code>status</code>, <code>amount_cents</code>, partial unique on <code>slot</code> where status is confirmed</td><td>The reservation. The partial unique constraint is what makes double booking impossible, not the view logic.</td></tr>
+    <tr><td><code>Payment</code></td><td><code>organization</code>, <code>booking</code>, <code>stripe_payment_intent_id</code> (unique), <code>amount_cents</code>, <code>status</code></td><td>Local projection of money movement, updated only by webhook handlers.</td></tr>
+    <tr><td><code>StripeEvent</code></td><td><code>stripe_event_id</code> (unique), <code>type</code>, <code>payload</code> (JSON), <code>processed_at</code></td><td>The idempotency ledger. Insert-or-skip decides whether a delivery may run.</td></tr>
+    <tr><td><code>Invoice</code></td><td><code>organization</code>, <code>booking</code>, <code>number</code> (unique per organisation), <code>issued_at</code>, <code>total_cents</code>, <code>pdf_file</code></td><td>Immutable financial document. Regenerating a PDF never changes the number or the total.</td></tr>
+  </tbody>
+</table>
+
+<h2>The tenancy strategy</h2>
+
+<p>Filtering in views is the failure mode this capstone exists to eliminate. It works until someone adds a view, a management command, a Celery task or a DRF viewset and forgets one line. Instead, put the tenant in the request context and make the default queryset fail closed.</p>
+
+<div class="code" data-file="core/tenancy.py" data-lang="python">
+<pre><code class="language-python">from contextvars import ContextVar
+
+from django.core.exceptions import ImproperlyConfigured
+from django.db import models
+
+_current_org = ContextVar("current_org", default=None)
+
+
+def set_current_org(org) -&gt; None:
+    _current_org.set(org)
+
+
+def get_current_org():
+    org = _current_org.get()
+    if org is None:
+        raise ImproperlyConfigured(
+            "No tenant in context. Use Model.objects.unscoped() deliberately, "
+            "never as a default."
+        )
+    return org
+
+
+class TenantQuerySet(models.QuerySet):
+    def for_org(self, org):
+        return self.filter(organization=org)
+
+
+class TenantManager(models.Manager.from_queryset(TenantQuerySet)):
+    def get_queryset(self):
+        return super().get_queryset().filter(organization=get_current_org())
+
+    def unscoped(self):
+        return super().get_queryset()
+
+
+class TenantModel(models.Model):
+    organization = models.ForeignKey("orgs.Organization", on_delete=models.PROTECT)
+
+    objects = TenantManager()
+
+    class Meta:
+        abstract = True
+</code></pre>
+</div>
+
+<p><code>TenantMiddleware</code> resolves the organisation from the URL slug or the authenticated user's default membership, verifies a <code>Membership</code> exists, and only then calls <code>set_current_org()</code>. A view that runs without a tenant raises <code>ImproperlyConfigured</code> immediately rather than returning every row in the table. Management commands and tests opt out explicitly with <code>.unscoped()</code>, which is greppable in code review — that is the point of the escape hatch.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why a contextvar and not thread-locals</p>
+  <p>Thread-locals leak between requests when a server reuses threads, and they break under async views. A <code>ContextVar</code> is copied into each task's context, so a request cannot inherit a previous request's tenant even when Gunicorn reuses the same worker. The trade-off is that background tasks start with an empty context: a Celery task must pass <code>organization_id</code> explicitly and re-establish the context, which is why task signatures in this project always carry it. If you cannot say that sentence in an interview, you do not yet understand multi-tenancy.</p>
+</div>
+
+<p>Prove the boundary with tests that assert <strong>404</strong>, not 403. The distinction matters: a 403 tells an attacker that booking 812 exists in some other organisation, which is exactly the information you are protecting.</p>
+
+<div class="code" data-file="tests/test_tenancy.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.urls import reverse
+
+
+@pytest.mark.django_db
+def test_other_organisation_booking_is_404(client, student_a, booking_b):
+    client.force_login(student_a)  # member of org A, booking belongs to org B
+
+    response = client.get(reverse("bookings:detail", args=[booking_b.pk]))
+
+    assert response.status_code == 404
+    assert booking_b.student.email not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_manager_fails_closed_without_context():
+    with pytest.raises(ImproperlyConfigured):
+        list(Booking.objects.all())
+</code></pre>
+</div>
+
+<h2>Payments: Checkout, webhooks and idempotency</h2>
+
+<p>The flow is deliberately boring, because boring payment code is correct payment code. The student clicks Pay; your server creates a Checkout Session with the booking id in <code>metadata</code> and redirects; Stripe hosts the card form; Stripe sends a webhook; your webhook handler is the only code allowed to mark a booking paid.</p>
+
+<div class="code" data-file="billing/checkout.py" data-lang="python">
+<pre><code class="language-python">import stripe
+from django.conf import settings
+from django.urls import reverse
+
+
+def create_checkout_session(booking, request):
+    return stripe.checkout.Session.create(
+        mode="payment",
+        customer_email=booking.student.email,
+        client_reference_id=str(booking.pk),
+        line_items=[
+            {
+                "quantity": 1,
+                "price_data": {
+                    "currency": booking.organization.currency.lower(),
+                    "unit_amount": booking.amount_cents,
+                    "product_data": {"name": f"Tutoring: {booking.slot.subject.name}"},
+                },
+            }
+        ],
+        metadata={
+            "booking_id": str(booking.pk),
+            "organization_id": str(booking.organization_id),
+        },
+        success_url=request.build_absolute_uri(
+            reverse("bookings:detail", args=[booking.pk])
+        ),
+        cancel_url=request.build_absolute_uri(reverse("bookings:cancel", args=[booking.pk])),
+    )
+</code></pre>
+</div>
+
+<p>The handler verifies the signature against the raw body — not the parsed JSON, because the signature covers the exact bytes — and inserts the event id before doing any work. If the insert collides, this delivery is a replay and returns 200 without applying anything.</p>
+
+<div class="code" data-file="billing/views.py" data-lang="python">
+<pre><code class="language-python">import json
+
+import stripe
+from django.conf import settings
+from django.db import transaction
+from django.http import HttpResponse, HttpResponseBadRequest
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+
+from .models import StripeEvent
+from .services import apply_stripe_event
+
+
+@csrf_exempt
+@require_POST
+def stripe_webhook(request):
+    payload = request.body
+    signature = request.headers.get("Stripe-Signature", "")
+
+    try:
+        event = stripe.Webhook.construct_event(
+            payload, signature, settings.STRIPE_WEBHOOK_SECRET
+        )
+    except ValueError:
+        return HttpResponseBadRequest("invalid payload")
+    except stripe.SignatureVerificationError:
+        return HttpResponseBadRequest("invalid signature")
+
+    with transaction.atomic():
+        _, created = StripeEvent.objects.get_or_create(
+            stripe_event_id=event["id"],
+            defaults={"type": event["type"], "payload": json.loads(payload)},
+        )
+        if not created:
+            return HttpResponse(status=200)  # replay: already applied
+
+        apply_stripe_event(event)
+
+    return HttpResponse(status=200)
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">The trap: at-least-once delivery</p>
+  <p>Stripe retries failed deliveries for up to three days, and the same event can arrive twice even when both requests succeed. If your handler treats delivery as a command — "mark paid, send receipt, increment payout" — a retry charges the payout report twice and emails the student again. You will see it locally the moment you run <code>stripe events resend evt_…</code> or replay from the dashboard. The ledger insert above is the fix, and the test that proves it must assert that two deliveries of the same event produce exactly one <code>Payment</code> and one receipt email.</p>
+</div>
+
+<p>Two rules for code review: the webhook view is <code>csrf_exempt</code> because Stripe has no session cookie — the signature is the authentication — and it must never read <code>request.POST</code>, which would consume the body before verification. And the success redirect is a UI event: it may say "processing", never "paid".</p>
+
+<h2>Booking without double-booking</h2>
+
+<p>A check followed by an insert is a race: two students can pass the check simultaneously. Lock the slot row inside the transaction and let the database's partial unique index be the final authority.</p>
+
+<div class="code" data-file="scheduling/services.py" data-lang="python">
+<pre><code class="language-python">from django.db import transaction
+from django.utils import timezone
+
+from .models import AvailabilitySlot, Booking
+
+
+class SlotUnavailable(Exception):
+    pass
+
+
+@transaction.atomic
+def reserve_slot(*, student, slot_id):
+    slot = (
+        AvailabilitySlot.objects.select_for_update()
+        .select_related("subject", "organization")
+        .get(pk=slot_id)
+    )
+
+    if slot.starts_at &lt;= timezone.now():
+        raise SlotUnavailable("slot is in the past")
+    if Booking.objects.filter(slot=slot, status=Booking.Status.CONFIRMED).exists():
+        raise SlotUnavailable("slot already booked")
+
+    return Booking.objects.create(
+        organization=slot.organization,
+        student=student,
+        slot=slot,
+        amount_cents=slot.subject.hourly_rate_cents,
+        status=Booking.Status.PENDING,
+    )
+</code></pre>
+</div>
+
+<p>The view maps <code>SlotUnavailable</code> to HTTP 409 for the API and a form error for the web page. Add a concurrency test with two threads or two sequential calls in separate transactions and assert exactly one booking exists; without that test, the lock is a comment.</p>
+
+<h2>Surface</h2>
+
+<p>Web routes serve the product; the API serves the mobile client. Both go through the same services, so the rules cannot drift.</p>
+
+<table>
+  <thead>
+    <tr><th>Method</th><th>Path</th><th>Who</th><th>Notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>GET</td><td><code>/</code></td><td>public</td><td>Marketing page with organisation signup</td></tr>
+    <tr><td>POST</td><td><code>/signup/</code></td><td>public</td><td>Creates organisation plus owner membership atomically</td></tr>
+    <tr><td>GET</td><td><code>/dashboard/</code></td><td>member</td><td>Role-specific summary, org-scoped</td></tr>
+    <tr><td>GET, POST</td><td><code>/tutors/&lt;id&gt;/availability/</code></td><td>owner, admin, that tutor</td><td>Slot creation validates overlap</td></tr>
+    <tr><td>GET</td><td><code>/book/&lt;slug&gt;/</code></td><td>student</td><td>Public catalogue for one organisation</td></tr>
+    <tr><td>POST</td><td><code>/book/&lt;slug&gt;/&lt;slot_id&gt;/</code></td><td>student</td><td>Locks slot, creates Checkout Session</td></tr>
+    <tr><td>GET</td><td><code>/invoices/&lt;id&gt;/</code></td><td>payer, owner</td><td>PDF download through a scoped queryset</td></tr>
+    <tr><td>GET</td><td><code>/reports/payouts/</code></td><td>owner</td><td>Per-tutor totals for a date range</td></tr>
+    <tr><td>POST</td><td><code>/stripe/webhook/</code></td><td>Stripe signature</td><td><code>csrf_exempt</code>, raw body, idempotent</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/bookings/</code></td><td>token, scoped</td><td>Students see their own; staff see the organisation's</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/bookings/</code></td><td>student</td><td>201 with booking, 409 when the slot is gone</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/invoices/</code></td><td>owner, admin</td><td>Paginated, 50 per page</td></tr>
+    <tr><td>GET</td><td><code>/api/docs/</code></td><td>staff</td><td>OpenAPI schema via drf-spectacular</td></tr>
+  </tbody>
+</table>
+
+<h2>Milestones</h2>
+
+<p>Four increments, one per week, each ending in something you can show. If a week's demo does not work, you do not start the next week's feature — you fix the demo.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <p class="card__kicker">Week 1 · Tenancy</p>
+    <h3>The boundary exists</h3>
+    <p>Organisation, Membership, TenantModel, middleware, fail-closed manager, two seeded organisations, and the 404-vs-403 test suite.</p>
+    <p><strong>Demo:</strong> log in as a tutor in org A, request an org B booking URL, get 404. Run the tenancy tests and show the count.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 2 · Scheduling</p>
+    <h3>Time can be sold</h3>
+    <p>Subject, TutorProfile, AvailabilitySlot, Booking with locking, overlap validation, and the API list/create endpoints.</p>
+    <p><strong>Demo:</strong> book a slot, then attempt the same slot from a second session and show the 409 with a single row in the database.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 3 · Money</p>
+    <h3>It can be paid for</h3>
+    <p>Checkout Session, webhook with signature verification, StripeEvent ledger, Payment and Invoice records, payout report.</p>
+    <p><strong>Demo:</strong> pay with <code>4242 4242 4242 4242</code>, resend the event from the dashboard, show one payment and one receipt.</p>
+  </div>
+  <div class="card">
+    <p class="card__kicker">Week 4 · Hardening</p>
+    <h3>It can be trusted</h3>
+    <p>Permission matrix tests, Docker Compose with PostgreSQL and a worker, CI, <code>.env.example</code>, ADR, README, seed command.</p>
+    <p><strong>Demo:</strong> fresh clone, <code>docker compose up</code>, seeded data, full test suite green, README walkthrough in five minutes.</p>
+  </div>
+</div>
+
+<h2>Acceptance criteria</h2>
+
+<ul>
+  <li>☐ A request for any object belonging to another organisation returns 404, and a test proves it for bookings, invoices and subjects.</li>
+  <li>☐ <code>Booking.objects.all()</code> raises <code>ImproperlyConfigured</code> outside a tenant context.</li>
+  <li>☐ Two concurrent attempts on one slot produce exactly one confirmed booking; the loser receives 409.</li>
+  <li>☐ Accessing a booking as a student of the same organisation who does not own it returns 404, not 403.</li>
+  <li>☐ A Checkout Session is created with the booking id in metadata, and the amount matches the server-side price, never a posted value.</li>
+  <li>☐ The webhook rejects a request with a missing or invalid signature with 400 and applies nothing.</li>
+  <li>☐ Delivering the same event id twice yields one <code>Payment</code>, one <code>Invoice</code> and one queued receipt email.</li>
+  <li>☐ The payout report totals equal the sum of confirmed bookings for the date range, verified by a test with fixed fixtures.</li>
+  <li>☐ <code>docker compose up</code> from a clean clone serves the app against PostgreSQL with migrations applied by the documented release step.</li>
+  <li>☐ CI runs Ruff, <code>pytest --cov</code> with a floor of 80% on <code>billing</code> and <code>core</code>, and <code>manage.py check --deploy</code>.</li>
+  <li>☐ <code>.env.example</code> lists every variable; no secret appears in Git history (<code>git log -p | grep sk_test</code> returns nothing).</li>
+  <li>☐ The README states the tenancy decision, the money flow and the one thing you would change at 100 tenants.</li>
+</ul>
+
+<h2>Required engineering practices</h2>
+
+<ul>
+  <li><strong>Tests first on the boundary.</strong> Every tenancy and money rule has a test that fails before the feature and passes after. Target 60+ tests; the reference solution has 74.</li>
+  <li><strong>CI on every push.</strong> Lint, format check, migrations check, tests with coverage, Docker image build.</li>
+  <li><strong>Docker Compose</strong> with <code>web</code>, <code>db</code> (PostgreSQL) and <code>worker</code> (Celery). SQLite is acceptable only for the first week.</li>
+  <li><strong>Settings split</strong> with <code>django-environ</code>; <code>DEBUG</code> defaults to false outside local; <code>ALLOWED_HOSTS</code> is explicit.</li>
+  <li><strong>One ADR</strong> (half a page) recording the tenancy decision, the alternatives and the consequences.</li>
+  <li><strong>A seed command</strong> that creates two organisations, four users, subjects, slots and one paid booking, so a reviewer can demo in two minutes.</li>
+  <li><strong>README</strong> with an architecture diagram, the role matrix, setup, test and demo instructions.</li>
+</ul>
+
+<h2>Stretch goals</h2>
+
+<p>Optional, and only after every acceptance criterion passes.</p>
+
+<ul>
+  <li><strong>Recurring availability</strong> with an RRULE field and a materialisation task that generates the next 30 days of slots without duplicating existing ones.</li>
+  <li><strong>Refunds and cancellations</strong> with a Stripe refund, a credit note, and a state machine that cannot move a booking from <code>refunded</code> back to <code>confirmed</code>.</li>
+  <li><strong>PDF invoices</strong> rendered in a Celery task, stored in object storage, with a deterministic invoice number that survives retries.</li>
+  <li><strong>Social login</strong> via <code>django-allauth</code>, with an organisation-selection step when a user belongs to more than one.</li>
+</ul>
+
+<h2>Portfolio evidence</h2>
+
+<p>This is the capstone most likely to be discussed in an interview, because money and isolation are the two things interviewers use to separate people who have shipped from people who have followed tutorials. Make the evidence easy to find.</p>
+
+<h3>What goes in the README</h3>
+
+<ul>
+  <li><strong>One paragraph</strong> on what Tutorly is and who uses it, then a diagram like Figure 1.</li>
+  <li><strong>The tenancy section</strong>: shared schema, contextvar, fail-closed manager, the 404 decision, and the two tests that prove it. Link to the test file.</li>
+  <li><strong>The money section</strong>: a numbered sequence from click to webhook to invoice, and the sentence "the redirect never marks anything paid".</li>
+  <li><strong>A role matrix</strong>: four roles × six resources, with the permission for each cell.</li>
+  <li><strong>Operations</strong>: how to run it, seed it, test it, and where the logs go.</li>
+  <li><strong>"What I would change at 100 tenants"</strong>: three honest paragraphs. This is the section reviewers read most closely.</li>
+</ul>
+
+<h3>Two numbers to measure and quote</h3>
+
+<p>Record what your suite reports; a measured number beats an adjective:</p>
+
+<ul>
+  <li><strong>Isolation coverage</strong> — for example "23 cross-tenant tests across 5 resources, all asserting 404, run in CI on every commit".</li>
+  <li><strong>Replay safety</strong> — for example "100 duplicate deliveries of the same <code>checkout.session.completed</code> event produce 1 payment and 1 email; verified by <code>test_webhook_replay_is_idempotent</code>".</li>
+</ul>
+
+<h3>Five interview questions this project answers with a story</h3>
+
+<ol>
+  <li>"How do you stop one customer seeing another customer's data?" — the manager, the contextvar, and the failure that made you choose fail-closed.</li>
+  <li>"A webhook arrives twice. What happens in your system?" — the ledger, the 200, and the test that proves one receipt.</li>
+  <li>"Why 404 rather than 403 for someone else's object?" — the enumeration argument, and the trade-off in debuggability.</li>
+  <li>"Where does the money state live, and why?" — Stripe as source of truth, the projection, and why the success URL is not a receipt.</li>
+  <li>"Two users book the last slot at once. Walk me through the database." — <code>select_for_update</code>, the partial unique index, and the 409.</li>
+</ol>
+
+<div class="callout callout--note">
+  <p class="callout__title">A note on the demo</p>
+  <p>Run the demo from a clean database with the seed command, on the Docker stack, with the browser and a terminal side by side. Show the cross-tenant 404, the double-booking 409, and the webhook replay before you show any feature. Reviewers remember the failure cases you handled, not the dashboard you styled.</p>
+</div>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://docs.stripe.com/webhooks">Stripe — Webhooks</a> — the delivery guarantees, retry schedule and signature verification you implemented.</li>
+    <li><a href="https://docs.stripe.com/api/idempotent_requests">Stripe — Idempotent requests</a> — the pattern behind the <code>StripeEvent</code> ledger, and how to use idempotency keys on your own API calls.</li>
+    <li><a href="https://docs.stripe.com/testing">Stripe — Testing</a> — test card numbers, decline codes and how to trigger specific events with the CLI.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/topics/db/managers/">Django docs — Managers</a> — the API you extended for <code>TenantManager</code>, including <code>from_queryset</code>.</li>
+    <li><a href="https://django-tenants.readthedocs.io/">django-tenants</a> — schema-per-tenant done properly; read it to understand what you rejected and what it would cost.</li>
+    <li><a href="https://github.com/pennersr/django-allauth">django-allauth</a> — the social-login stretch goal, and a good example of a library that owns its own models.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Grade this yourself against the <a href="#/p/capstone-rubric">rubric</a> before you submit: if a stranger cannot get the stack running from your README in ten minutes, the tenancy work will not be seen.</p>
+  <a class="btn" href="#/p/capstone-rubric">Open the rubric</a>
+</footer>

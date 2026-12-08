@@ -1,0 +1,838 @@
+<header class="lesson-head">
+  <p class="eyebrow">Module 5 · Services &amp; integration <span class="dot"></span> <span>Week 10</span></p>
+  <h1>Front-end integration with HTMX</h1>
+  <p class="lede">Most "we need a JavaScript framework" decisions are really "we need one button to update one number without reloading the page". HTMX buys that for fourteen kilobytes and no build step, by treating HTML as the wire format it always was. This chapter adds live seat counts and inline enrolment to CampusHub without giving up server-rendered pages, working links, or a site that still functions with JavaScript disabled.</p>
+  <ul class="meta-row">
+    <li>Chapter 16</li>
+    <li>Advanced</li>
+    <li>110 minutes</li>
+    <li>CampusHub v1.6</li>
+  </ul>
+</header>
+
+<section class="objectives">
+  <h2>Learning objectives</h2>
+  <p>By the end of this chapter you should be able to:</p>
+  <ul>
+    <li>Explain hypermedia-driven interaction and say when it beats a JSON API plus a client-side renderer.</li>
+    <li>Use <code>hx-get</code>, <code>hx-post</code>, <code>hx-target</code>, <code>hx-swap</code>, <code>hx-trigger</code> and <code>hx-indicator</code> correctly, including the default target.</li>
+    <li>Serve one resource as a full page and as a fragment, branching on the <code>HX-Request</code> header, without duplicating template markup.</li>
+    <li>Wire Django's CSRF token into HTMX requests and diagnose the 403 that appears when you forget.</li>
+    <li>Build a progressively enhanced enrolment flow that works with JavaScript off and updates the page with JavaScript on.</li>
+    <li>Make partial updates accessible with live regions, and choose between polling, server-sent events and a JSON API on evidence rather than fashion.</li>
+  </ul>
+</section>
+
+<section class="prereq">
+  <h2>Before you start</h2>
+  <ul>
+    <li>Chapters 14 and 15 complete: CampusHub v1.5 running, <code>catalog:enroll</code> taking a slug, and the <code>/api/v1/</code> endpoints from Chapter 14 available for comparison.</li>
+    <li>A browser with a JavaScript toggle you can find — Firefox's <code>javascript.enabled</code> in <code>about:config</code>, or Chrome DevTools → Settings → Debugger → Disable JavaScript. You will need it for one verification step.</li>
+    <li>No Node, no bundler, no <code>package.json</code>. If a tutorial tells you to install one for this chapter, close the tab.</li>
+  </ul>
+</section>
+
+<h2>The default is HTML, and it was never the problem</h2>
+
+<p>The single-page application became the default answer to "make this page feel responsive", and it solved real problems for applications with dense client state: a spreadsheet, a design canvas, an offline-capable field tool. It also imposed a tax on every project that adopted it for a login form. You now maintain two applications, two dependency trees, two deploy pipelines and two copies of every validation rule. The server returns JSON; the client reassembles HTML; the router is duplicated on the client; the first paint waits for a bundle.</p>
+
+<p><strong>HTMX</strong> is a small JavaScript library that inverts that arrangement. Instead of the client fetching data and rendering markup, any element can issue an HTTP request and put the <em>returned HTML</em> somewhere in the document. The server keeps owning the markup, the validation and the state, which is where Django is strongest. The library is roughly 14 KB gzipped, has no dependencies and no build step, and degrades to ordinary links and forms when it is absent.</p>
+
+<p>The idea has a name: <strong>hypermedia as the engine of application state</strong>. The server sends not just data but the available actions — a form, a link, a disabled button — and the client's job is to display them and let the user follow them. That is how the web worked before JSON, and it remains the cheapest architecture for CRUD-shaped applications, which is most of them.</p>
+
+<div class="callout callout--note">
+  <p class="callout__title">This is not anti-JavaScript</p>
+  <p>HTMX is JavaScript, and you will still write some for behaviour it does not cover: a chart, a drag-and-drop board, a rich text editor. The claim is narrower and more useful: <em>the page's navigation and state transitions should be HTTP requests that return HTML</em>, because that keeps one source of truth. Reach for a client-side framework when the interaction is genuinely stateful and local — drawing, editing, offline queues — not because the button should not reload the page.</p>
+</div>
+
+<h2>One attribute, one round trip</h2>
+
+<p>The smallest useful HTMX program is an element with three attributes. <code>hx-get</code> says where to send the request; <code>hx-target</code> says which element receives the response; <code>hx-swap</code> says how the response replaces the target's content. A fourth, <code>hx-trigger</code>, changes when the request fires — the default is the element's natural event, which for a button is a click and for an input is a change.</p>
+
+<figure class="figure">
+<pre class="diagram">  browser                                    Django
+  ───────                                    ──────
+  click
+    │
+    ├─ hx-get="/courses/cs101/seats/" ─────▶ URLconf → view
+    │  HX-Request: true                       │
+    │  (cookies, CSRF header)                 ├─ query: 2
+    │                                         ├─ render("…/_seat_text.html")
+    │◀──────── 200 text/html ─────────────────┘   (fragment, no &lt;html&gt;)
+    │
+    ├─ hx-target="#seat-line"
+    ├─ hx-swap="innerHTML"      →  #seat-line.textContent = response
+    └─ htmx processes the new content (attributes included)</pre>
+  <figcaption><b>Figure 1.</b> The server answers with a fragment of HTML. HTMX substitutes it into the target and then processes the new nodes, so a partial may itself carry attributes that trigger further requests.</figcaption>
+</figure>
+
+<div class="code" data-file="templates/catalog/course_detail.html (the shape)" data-lang="html">
+<pre><code class="language-html">&lt;p id="seat-line"
+   hx-get="{% url 'catalog:course_seats' course.slug %}"
+   hx-trigger="every 15s"
+   hx-target="this"
+   hx-swap="innerHTML"&gt;
+  12 of 30 seats taken
+&lt;/p&gt;
+</code></pre>
+</div>
+
+<p>Three defaults are worth memorising, because each one produces a confusing bug when you forget it. The default target is the element that made the request, so an <code>hx-get</code> with no <code>hx-target</code> replaces the button you clicked. The default swap is <code>innerHTML</code>, which keeps the target element and its attributes. And requests are only issued for the element's default event unless <code>hx-trigger</code> says otherwise — <code>every 15s</code> for polling, <code>revealed</code> for lazy loading, <code>load</code> for something that should happen immediately.</p>
+
+<table>
+  <thead>
+    <tr><th>Attribute</th><th>What it controls</th><th>Common values</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>hx-get</code> / <code>hx-post</code></td><td>The request. Any HTTP verb has an equivalent.</td><td>URL, usually <code>{% url %}</code></td></tr>
+    <tr><td><code>hx-target</code></td><td>Which element receives the response</td><td><code>this</code>, <code>#id</code>, <code>closest form</code>, <code>find .result</code></td></tr>
+    <tr><td><code>hx-swap</code></td><td>How the response is inserted</td><td><code>innerHTML</code>, <code>outerHTML</code>, <code>beforeend</code>, <code>delete</code>, <code>none</code></td></tr>
+    <tr><td><code>hx-trigger</code></td><td>When the request fires</td><td><code>click</code>, <code>change</code>, <code>every 15s</code>, <code>revealed</code>, <code>delay:300ms</code></td></tr>
+    <tr><td><code>hx-indicator</code></td><td>Element shown while a request is in flight</td><td><code>#spinner</code>, <code>closest .card</code></td></tr>
+    <tr><td><code>hx-disabled-elt</code></td><td>Element disabled during the request</td><td><code>find button</code></td></tr>
+    <tr><td><code>hx-push-url</code></td><td>Update the address bar and history</td><td><code>true</code></td></tr>
+    <tr><td><code>hx-swap-oob</code></td><td>In a <em>response</em>: swap this fragment somewhere else</td><td><code>true</code>, <code>innerHTML</code></td></tr>
+  </tbody>
+</table>
+
+<h2>Two representations of one resource</h2>
+
+<p>The fragment has to come from somewhere, and the naive answer — a separate view that renders a separate template — duplicates the logic you already have. The better pattern: one view, one context, two templates, chosen by whether the request came from HTMX. The header is <code>HX-Request</code>, and Django exposes it through the ordinary headers mapping.</p>
+
+<div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.shortcuts import get_object_or_404, render
+
+from .models import Course
+
+
+def course_detail(request, slug):
+    course = get_object_or_404(Course, slug=slug, is_published=True)
+    template = (
+        "catalog/_course_body.html"
+        if request.headers.get("HX-Request") == "true"
+        else "catalog/course_detail.html"
+    )
+    return render(request, template, {"course": course})
+</code></pre>
+</div>
+
+<p>The full template extends <code>base.html</code> and includes the partial; the partial contains only the region that changes. One source of markup, two entry points. A request from a browser's address bar gets the whole page; a request from HTMX gets the region, because that is all it is going to insert.</p>
+
+<div class="callout callout--deep">
+  <p class="callout__title">Why HX-Request is enough</p>
+  <p>A view that branches on a header is doing <strong>content negotiation</strong> — the same mechanism that produces HTML or JSON from one endpoint depending on <code>Accept</code>. HTMX sends <code>HX-Request: true</code> and, by default, also <code>HX-Current-URL</code>, <code>HX-Target</code> and <code>HX-Trigger</code>; the server can therefore know not just that this is an HTMX request but which element asked and what triggered it. The header is a hint, not a security boundary: anyone can set it with <code>curl</code>. That is fine, because the fragment and the page are the same resource rendered at two sizes — authorisation must be enforced on the data, never on the template choice. A view that returns sensitive data only in the "full page" branch is a vulnerability with a friendly name.</p>
+</div>
+
+<p>Two failure modes follow directly. If you branch the wrong way round, the fragment request returns a complete document and you get a navigation bar nested inside a paragraph. If the partial is not included by the full template, the two copies drift and a change made for HTMX silently does not appear on a normal page load.</p>
+
+<h2>Install it without a CDN</h2>
+
+<p>Serve the library from your own static files. A CDN is a third-party dependency in your critical path, it breaks on offline development, and it needs a <code>Content-Security-Policy</code> exception you would rather not grant. Vendor a pinned version, commit it, and upgrade deliberately.</p>
+
+<div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">mkdir -p static/vendor
+curl -fsSL -o static/vendor/htmx.min.js \
+  https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js
+wc -c static/vendor/htmx.min.js     # ~50 KB minified, ~14 KB over the wire once gzipped
+</code></pre>
+</div>
+
+<div class="code" data-file="templates/base.html (add before &lt;/body&gt;)" data-lang="html">
+<pre><code class="language-html">{% load static %}
+&lt;script src="{% static 'vendor/htmx.min.js' %}" defer&gt;&lt;/script&gt;
+</code></pre>
+</div>
+
+<p><code>defer</code> keeps the parser moving and guarantees the library runs after the DOM exists, which is what HTMX needs to find attributes. Do not add <code>async</code>: the order between HTMX and any extension you load later matters.</p>
+
+<div class="callout callout--warn">
+  <p class="callout__title">Pin the version in the filename or in your notes</p>
+  <p><code>htmx.min.js</code> with no version is how a silent breaking change ships itself. Either name the file <code>htmx-2.0.4.min.js</code> or record the version in <code>NOTES.md</code> next to the download command. HTMX 2 split the extensions (SSE, WebSockets, morphing swaps) into separate files under <code>htmx-ext-*</code>; if a tutorial says "HTMX has SSE built in", it is describing version 1.</p>
+</div>
+
+<h2>POST, CSRF, and the 403 you will meet</h2>
+
+<p>Django rejects unsafe requests without a CSRF token, and that includes every <code>hx-post</code>. There are two sources the middleware accepts: a <code>csrfmiddlewaretoken</code> field in the POST body, or an <code>X-CSRFToken</code> header. A form rendered with <code>{% csrf_token %}</code> already satisfies the first, which is why <code>hx-post</code> on that form works with no extra wiring. Every other case — a button outside a form, an <code>hx-delete</code>, a request built from a table row — needs the header.</p>
+
+<p>Set it once, on <code>&lt;body&gt;</code>, so every descendant inherits it. The value is HTML-escaped by Django and the JSON lives in a single-quoted attribute, so the double quotes stay literal.</p>
+
+<div class="code" data-file="templates/base.html (body tag)" data-lang="html">
+<pre><code class="language-html">&lt;body hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'&gt;
+</code></pre>
+</div>
+
+<div class="callout callout--trap">
+  <p class="callout__title">403 Forbidden, and the exact reason</p>
+  <p>A request with no token produces Django's CSRF failure page: <code>CSRF verification failed. Request aborted.</code> followed by <code>Reason given for failure: CSRF token missing.</code> Inside an HTMX target that page renders as a wall of text in place of your button, which is how you know it is a CSRF problem rather than a 404. Three causes account for almost all of them: <code>hx-headers</code> was added to the element that gets swapped away (attributes die with the element); the token attribute was written with double quotes around the JSON, which truncates it at the first inner quote; or the view is behind <code>@csrf_exempt</code> in one place and the form posts to a different URL. Check the header on the request in DevTools → Network before touching the view.</p>
+</div>
+
+<p>One more case is specific to authentication rather than CSRF. If the session expires while a page is open, <code>@login_required</code> returns a <code>302</code> to the login page. HTMX follows redirects inside its XHR and swaps the entire login document into your small target. The fix is a header the library understands: <code>HX-Redirect</code> on a response tells the browser to navigate, rather than swap. You will write that decorator in the build section.</p>
+
+<h2>The swap vocabulary</h2>
+
+<p>Choosing the right swap prevents most subtle bugs. <code>innerHTML</code> keeps the target element and replaces its children — the right default when the target owns attributes that must survive, such as a polling trigger. <code>outerHTML</code> replaces the element itself, which is what you want when the response includes the wrapper and its state, but it destroys the old element's attributes, so the response must carry them again. <code>beforeend</code> appends, which suits "load more" lists. <code>delete</code> removes the target, for deleting a row. <code>none</code> performs the request and swaps nothing — useful when the response only carries out-of-band updates or an <code>HX-Trigger</code> event.</p>
+
+<div class="code" data-file="templates/catalog/_enrol_action.html (swap variants)" data-lang="html">
+<pre><code class="language-html">&lt;!-- append a row instead of replacing the list --&gt;
+&lt;form hx-post="{% url 'catalog:enroll' course.slug %}"
+      hx-target="#enrolments" hx-swap="beforeend"&gt;
+
+&lt;!-- remove the row after a successful delete --&gt;
+&lt;button hx-delete="{% url 'catalog:enrollment_cancel' enrollment.pk %}"
+        hx-target="closest li" hx-swap="delete"
+        hx-confirm="Drop {{ course.code }}?"&gt;Drop&lt;/button&gt;
+
+&lt;!-- request only; the response carries out-of-band swaps --&gt;
+&lt;button hx-post="{% url 'catalog:enroll' course.slug %}" hx-swap="none"&gt;Enrol&lt;/button&gt;
+</code></pre>
+</div>
+
+<p>Targets are resolved with a small selector language. <code>this</code> is the requesting element; a CSS selector is global; <code>closest form</code> walks up from the trigger, which is how a button inside a form finds the form; <code>find .row</code> searches down. Prefer <code>closest</code> and <code>find</code> in components that can appear twice on one page — two enrolment panels with the same <code>id</code> is invalid HTML, and a global selector will update the wrong one.</p>
+
+<p><code>hx-indicator</code> names an element that receives the <code>htmx-request</code> class while the request is in flight. The convention is a hidden element with class <code>htmx-indicator</code>, revealed by CSS. Pair it with <code>hx-disabled-elt</code> so a double-click cannot send two enrolments; the second one would be rejected by the unique constraint anyway, but a disabled button is a better user experience than an error message about a race.</p>
+
+<div class="code" data-file="static/css/app.css (append)" data-lang="css">
+<pre><code class="language-css">.htmx-indicator {
+  opacity: 0;
+  transition: opacity 150ms ease-in;
+}
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .htmx-indicator { transition: none; }
+}
+</code></pre>
+</div>
+
+<h2>Progressive enhancement is the whole argument</h2>
+
+<p>Every HTMX interaction should be an ordinary HTTP interaction that HTMX makes faster. The enrol button is a submit button inside a form with a real <code>method</code> and <code>action</code>; the polling paragraph is a link-free element that simply does not update without JavaScript. When you add <code>hx-post</code> to the form, you are not replacing the form — you are telling HTMX to intercept its submission. If the library fails to load, the browser submits the form the old way, Django redirects, and the page reflects the new state.</p>
+
+<p>This is the test that separates real progressive enhancement from a claim: disable JavaScript, complete the primary task, confirm the database changed and the page shows it. It takes thirty seconds and it catches the class of bug where an entire feature exists only in an attribute value.</p>
+
+<div class="callout callout--tip">
+  <p class="callout__title">The server must accept both shapes of the same action</p>
+  <p>One view, two responses: <code>200</code> with a fragment for HTMX, <code>302</code> with a redirect for a normal form post. The business logic is identical; only the last five lines differ. If you find yourself writing a second view for the JavaScript path, you have created two implementations of one rule, and one of them will fall behind.</p>
+</div>
+
+<h2>Polling, events, and when to stop polling</h2>
+
+<p>A live seat count with <code>hx-trigger="every 15s"</code> costs one request per open page per fifteen seconds. Fifty students with the page open is 3.3 requests per second — trivial for Django. Five hundred is 33 per second, which is still fine on a laptop and noticeable on a small container. Two thousand is 133 per second, at which point you are paying for a polling fleet to answer "has a number changed".</p>
+
+<p>Three escalating answers, in the order you should try them:</p>
+
+<ol>
+  <li><strong>Poll less, and stop when hidden.</strong> Thirty seconds is indistinguishable from live for a seat count. Ten seconds is the practical floor before users notice lag; below that, use events. Polling continues in background tabs unless you gate it, so check the tab-visibility behaviour of your trigger before assuming the cost is zero.</li>
+  <li><strong>Server-sent events.</strong> One long-lived HTTP response pushes updates to every client; the browser reconnects automatically. In HTMX 2 this is the <code>htmx-ext-sse</code> extension, loaded after the core. On Django it is a <code>StreamingHttpResponse</code> with <code>text/event-stream</code>, which under WSGI occupies a worker for the life of the connection — fine for twenty viewers, fatal for two thousand. Django's async views and an ASGI server are the production answer, which is why Chapter 17 runs Uvicorn workers behind Gunicorn.</li>
+  <li><strong>Push a targeted update.</strong> If only the affected page needs to know, <code>HX-Trigger</code> on the response can fire a client event that asks a specific fragment to refresh. It is still a request, but it happens when something changed rather than on a timer.</li>
+</ol>
+
+<div class="code" data-file="catalog/views.py (SSE sketch — not part of the build)" data-lang="python">
+<pre><code class="language-python">import asyncio
+import json
+
+from django.http import StreamingHttpResponse
+
+
+async def seat_stream(request, slug):
+    async def events():
+        while True:
+            course = await Course.objects.aget(slug=slug)
+            taken = await course.enrollments.filter(status="enrolled").acount()
+            yield f"event: seats\ndata: {json.dumps({'taken': taken})}\n\n"
+            await asyncio.sleep(5)
+
+    return StreamingHttpResponse(events(), content_type="text/event-stream")
+</code></pre>
+</div>
+
+<p>Do not build this yet. Polling is correct until a measurement says otherwise, and the measurement is "requests per second on the seat endpoint" from the logs you added in Chapter 11. Optimising before you have that number is how people end up with a WebSocket server for a page nobody has open.</p>
+
+<h2>Where JSON still wins</h2>
+
+<p>HTMX is a browser technology. A mobile application, a partner's integration and your own command-line tool cannot consume HTML fragments usefully — they want a representation of the resource. That is what Chapter 14's <code>/api/v1/courses/</code> is for, and the two can coexist on one Django project: HTML for the browser, JSON for programs, both backed by the same models and the same service layer.</p>
+
+<p>Two boundaries cause most of the confusion. The first is <strong>CORS</strong>: a browser refuses to let <code>https://app.example.edu</code> read a response from <code>https://api.example.edu</code> unless the API sends <code>Access-Control-Allow-Origin</code>. This is a rule enforced by the browser, not by the server — <code>curl</code> and a mobile app ignore it entirely, which is why "it works in Postman" proves nothing about the browser. If you do allow a separate origin, credentials need <code>CORS_ALLOW_CREDENTIALS = True</code> and an explicit origin list; a wildcard and cookies are mutually exclusive.</p>
+
+<div class="code" data-file="config/settings/base.py (only if a separate origin is real)" data-lang="python">
+<pre><code class="language-python">INSTALLED_APPS += ["corsheaders"]
+MIDDLEWARE.insert(0, "corsheaders.middleware.CorsMiddleware")
+
+CORS_ALLOWED_ORIGINS = ["https://app.example.edu"]
+CORS_ALLOW_CREDENTIALS = True
+CSRF_TRUSTED_ORIGINS = ["https://app.example.edu"]
+</code></pre>
+</div>
+
+<p>The second boundary is <strong>authentication</strong>. Session cookies work for same-origin HTMX because the browser attaches them automatically. A separate origin needs either a token in an <code>Authorization</code> header or a cookie with <code>SameSite=None; Secure</code> and a CSRF strategy — and at that point you are maintaining two auth systems, which is a cost to name in your architecture note rather than discover in production.</p>
+
+<p>A SPA is justified when the client holds substantial state that must survive navigation: an editor with undo history, a multiplayer canvas, an offline queue. If your pages are lists, forms and detail views, the SPA's benefit is a feeling, and its cost is a second application.</p>
+
+<h2>Accessibility of partial updates</h2>
+
+<p>A screen reader announces page loads, not DOM mutations. When HTMX swaps a fragment, sighted users see the new number and everyone else hears nothing unless you say so. Three small habits cover most of it:</p>
+
+<ul>
+  <li><strong>Announce, do not decorate.</strong> Put <code>role="status"</code> and <code>aria-live="polite"</code> on the element whose text changes, and keep that element itself alive across swaps by using <code>innerHTML</code>. If the live region is destroyed and recreated on every poll, the change is not announced.</li>
+  <li><strong>Never announce a poll.</strong> A seat count that updates every fifteen seconds would interrupt a screen reader constantly. Announce the result of a user action, and leave ambient updates visual, or mark them off with a threshold ("fewer than five seats left").</li>
+  <li><strong>Keep focus.</strong> A swap that replaces the focused button drops focus to the body, so the next Tab starts at the top of the page. Swap the smallest region that changed, or restore focus deliberately after the request.</li>
+</ul>
+
+<div class="code" data-file="templates/catalog/course_detail.html (announcement region)" data-lang="html">
+<pre><code class="language-html">&lt;p id="enrol-message" role="status" aria-live="polite" class="notice"&gt;
+  {% for message in messages %}{{ message }}{% endfor %}
+&lt;/p&gt;
+
+&lt;p id="seat-line" aria-live="polite" aria-atomic="true"
+   hx-get="{% url 'catalog:course_seats' course.slug %}"
+   hx-trigger="every 15s" hx-target="this" hx-swap="innerHTML"&gt;
+  {% include "catalog/_seat_text.html" %}
+&lt;/p&gt;
+</code></pre>
+</div>
+
+<p><code>aria-atomic="true"</code> makes the reader announce the whole sentence rather than the changed word, which matters for "18 left" becoming "17 left". <code>aria-busy="true"</code> on a region during a request suppresses duplicate announcements; add it from an <code>hx-on::before-request</code> handler if you need it, and remove it afterwards. And test with a screen reader at least once per project — on Windows, NVDA with Firefox; on macOS, VoiceOver with Safari. It takes ten minutes and changes how you think about swaps.</p>
+
+<div class="checkpoint">
+  <p class="checkpoint__title">Checkpoint</p>
+  <p>Make the catalogue's search and filter form update results without a page load. Typing in the search box should debounce at 400 ms; changing a select should fire immediately; the URL must update so the result can be bookmarked and shared. The full page must still work with JavaScript disabled.</p>
+  <details class="solution">
+    <summary>Show solution</summary>
+    <p>The form keeps <code>method="get"</code> and its <code>action</code>, and gains four attributes. The trigger combines an immediate event (<code>change</code>), a debounced one scoped to the search input, and <code>submit</code> so the Enter key still works. The view branches on <code>HX-Request</code> and returns the results partial; the full template includes the same partial, so there is one copy of the markup.</p>
+    <div class="code" data-file="templates/catalog/course_list.html" data-lang="html">
+<pre><code class="language-html">&lt;form method="get" action="{% url 'catalog:course_list' %}"
+      hx-get="{% url 'catalog:course_list' %}"
+      hx-target="#course-results"
+      hx-trigger="submit, change, keyup changed delay:400ms from:input[type=search]"
+      hx-push-url="true"&gt;
+  {% csrf_token %}
+  &lt;!-- the same inputs as before --&gt;
+&lt;/form&gt;
+
+&lt;section id="course-results"&gt;
+  {% include "catalog/_course_results.html" %}
+&lt;/section&gt;
+</code></pre>
+    </div>
+    <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.db.models import Q
+
+
+def course_list(request):
+    courses = (
+        Course.objects.filter(is_published=True)
+        .select_related("department", "term")
+        .order_by("code")
+    )
+    query = request.GET.get("q", "").strip()
+    if query:
+        courses = courses.filter(Q(title__icontains=query) | Q(code__icontains=query))
+    context = {"courses": courses, "query": query}
+    template = (
+        "catalog/_course_results.html"
+        if request.headers.get("HX-Request") == "true"
+        else "catalog/course_list.html"
+    )
+    return render(request, template, context)
+</code></pre>
+    </div>
+    <p>Two details make it hold together. The partial is the single source of the results markup, included by the full page, so the two paths cannot drift. And <code>hx-push-url="true"</code> keeps the query string in the address bar, which means the back button and a shared link both behave as the user expects — a benefit SPAs usually have to reimplement by hand.</p>
+  </details>
+</div>
+
+<section class="quiz" data-quiz="16">
+  <h2>Checkpoint</h2>
+  <p class="quiz__intro">Answer without scrolling back. Explanations appear once you choose.</p>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">1</span> A button has <code>hx-post="/enroll/"</code> and no <code>hx-target</code>. What happens to the response?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">It replaces the page body</button>
+      <button type="button" class="quiz__opt" data-opt="b">It replaces the button, because the default target is the requesting element</button>
+      <button type="button" class="quiz__opt" data-opt="c">It is ignored until a target is set</button>
+      <button type="button" class="quiz__opt" data-opt="d">It opens in a new tab</button>
+    </div>
+    <p class="quiz__explain">The default target is the element that issued the request, and the default swap is <code>innerHTML</code>, so the button's label is replaced by the whole fragment. That is the origin of the "my button turned into a paragraph" bug; name a target, or use <code>hx-swap="none"</code> when the response only carries out-of-band updates.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="c">
+    <p class="quiz__prompt"><span class="quiz__n">2</span> Why does the enrol view return a fragment when <code>HX-Request</code> is present and a redirect otherwise?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Because fragments are faster to render</button>
+      <button type="button" class="quiz__opt" data-opt="b">Because HTMX cannot follow redirects</button>
+      <button type="button" class="quiz__opt" data-opt="c">So the server-rendered flow keeps working without JavaScript while the HTMX path avoids swapping a whole document into a small target</button>
+      <button type="button" class="quiz__opt" data-opt="d">Because Django cannot render a full template in an XHR</button>
+    </div>
+    <p class="quiz__explain">A normal form post needs the redirect to reach the updated page. An HTMX request needs just the changed region, otherwise the response would nest an entire document inside the target. One view, two representations, identical business logic.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="a">
+    <p class="quiz__prompt"><span class="quiz__n">3</span> An <code>hx-post</code> returns <code>403 Forbidden</code> with "CSRF token missing". The form has no <code>{% csrf_token %}</code> and the page sets no <code>hx-headers</code>. What is the correct fix?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Send the token in an <code>X-CSRFToken</code> header, for example via <code>hx-headers</code> on a persistent ancestor</button>
+      <button type="button" class="quiz__opt" data-opt="b">Decorate the view with <code>@csrf_exempt</code></button>
+      <button type="button" class="quiz__opt" data-opt="c">Set <code>CSRF_COOKIE_HTTPONLY = True</code></button>
+      <button type="button" class="quiz__opt" data-opt="d">Change the method to GET</button>
+    </div>
+    <p class="quiz__explain">Django accepts the token from the POST body or the <code>X-CSRFToken</code> header. Exempting the view removes the protection; <code>CSRF_COOKIE_HTTPONLY</code> is about JavaScript reading the cookie and does not affect header verification; GET would make a state change cacheable and crawler-triggerable.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="d">
+    <p class="quiz__prompt"><span class="quiz__n">4</span> Polling every 15 seconds is acceptable until what point?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">Never — always use WebSockets</button>
+      <button type="button" class="quiz__opt" data-opt="b">As soon as more than one user is online</button>
+      <button type="button" class="quiz__opt" data-opt="c">When the page has more than 100 KB of HTML</button>
+      <button type="button" class="quiz__opt" data-opt="d">When the request rate it produces at expected concurrency exceeds what the endpoint can serve within budget</button>
+    </div>
+    <p class="quiz__explain">The deciding number is requests per second at realistic concurrency, compared with latency and capacity. 50 viewers at 15 s is 3.3 req/s; 2,000 is 133 req/s. Polling is the right default until that arithmetic, or the log data, says otherwise.</p>
+  </div>
+
+  <div class="quiz__q" data-answer="b">
+    <p class="quiz__prompt"><span class="quiz__n">5</span> Where should <code>aria-live="polite"</code> go for a seat count that updates by polling?</p>
+    <div class="quiz__opts">
+      <button type="button" class="quiz__opt" data-opt="a">On the <code>&lt;body&gt;</code>, so everything is announced</button>
+      <button type="button" class="quiz__opt" data-opt="b">On the element whose text changes, swapped with <code>innerHTML</code> so the region survives</button>
+      <button type="button" class="quiz__opt" data-opt="c">On the form's submit button</button>
+      <button type="button" class="quiz__opt" data-opt="d">Nowhere; screen readers detect DOM changes automatically</button>
+    </div>
+    <p class="quiz__explain">Live regions announce changes to content inside a region that already exists. If the swap destroys and recreates the region, the mutation is not announced. Announcing the whole body would make every update interrupt the user, and screen readers do not automatically announce arbitrary DOM changes.</p>
+  </div>
+</section>
+
+<section class="exercises">
+  <h2>Exercises</h2>
+
+  <div class="tier tier--warm">
+    <p class="tier__label">Warm-up <span>15 min</span></p>
+    <p>Add <code>hx-boost="true"</code> to the site's main navigation, load a catalogue page, and watch the Network panel. Then disable JavaScript and click the same link. Explain in two sentences what changed in the request, what changed in the response, and why the URL and back button still work in both cases.</p>
+  </div>
+
+  <div class="tier tier--core">
+    <p class="tier__label">Core <span>40 min</span></p>
+    <p>Add a "drop course" button to each row of the student dashboard. It must post to <code>catalog:enrollment_cancel</code>, remove the row with <code>hx-swap="delete"</code>, and update a count of enrolled courses in the page header. Use an out-of-band swap for the count. Then make it work with JavaScript off, where the redirect returns the user to the dashboard with a message.</p>
+  </div>
+
+  <div class="tier tier--stretch">
+    <p class="tier__label">Stretch <span>2 h</span></p>
+    <p>Replace the fifteen-second poll with server-sent events for one endpoint, keeping polling as the fallback when the extension is unavailable. Measure both under a synthetic load of 100 concurrent clients with a tool of your choice, and write <code>docs/live-updates.md</code> with the request rate, the worker count required, and a recommendation with its cost. This document is portfolio material: it shows you can compare two architectures with numbers instead of preferences.</p>
+  </div>
+</section>
+
+<section class="build">
+  <h2>Build along: CampusHub v1.6</h2>
+  <p class="build__tag">campus_hub → static/vendor/htmx.min.js, templates/base.html, static/css/app.css, catalog/decorators.py, catalog/views.py, catalog/urls.py, templates/catalog/_enrol_state.html, course_detail.html, tests/test_htmx_enrolment.py</p>
+
+  <p>This version adds a live seat count and inline enrolment to the course detail page. The rules do not change: capacity is still enforced by <code>enroll_student</code> with its row lock, the form still works without JavaScript, and the seat fragment is generated from the same annotation the page uses.</p>
+
+  <div class="codewalk">
+    <p class="codewalk__title">Guided walkthrough</p>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">1</span> Vendor the library and load it</p>
+      <p>Download a pinned build into static files, then load it with <code>defer</code> and set the CSRF header once on <code>&lt;body&gt;</code>.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">mkdir -p static/vendor
+curl -fsSL -o static/vendor/htmx.min.js \
+  https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js
+ls -lh static/vendor/htmx.min.js
+</code></pre>
+      </div>
+      <div class="code" data-file="templates/base.html" data-lang="html">
+<pre><code class="language-html">{% load static %}
+&lt;!doctype html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+  &lt;meta charset="utf-8"&gt;
+  &lt;meta name="viewport" content="width=device-width, initial-scale=1"&gt;
+  &lt;title&gt;{% block title %}CampusHub{% endblock %}&lt;/title&gt;
+  &lt;link rel="stylesheet" href="{% static 'css/app.css' %}"&gt;
+&lt;/head&gt;
+&lt;body hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
+      hx-indicator="#global-spinner"&gt;
+  &lt;header class="site-header"&gt;
+    &lt;a class="brand" href="{% url 'catalog:course_list' %}"&gt;CampusHub&lt;/a&gt;
+  &lt;/header&gt;
+
+  &lt;main class="wrap"&gt;
+    {% block content %}{% endblock %}
+  &lt;/main&gt;
+
+  &lt;p id="global-spinner" class="htmx-indicator" aria-hidden="true"&gt;Working…&lt;/p&gt;
+  &lt;script src="{% static 'vendor/htmx.min.js' %}" defer&gt;&lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+</code></pre>
+      </div>
+      <p>Keep whatever navigation your <code>base.html</code> already has; the two changes that matter are the <code>hx-headers</code> attribute on <code>&lt;body&gt;</code> and the script tag. If your navigation still uses un-namespaced URL names, leave it — Chapter 8 already covered that migration.</p>
+      <div class="code" data-file="static/css/app.css (append)" data-lang="css">
+<pre><code class="language-css">.htmx-indicator {
+  opacity: 0;
+  transition: opacity 150ms ease-in;
+}
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .htmx-indicator { transition: none; }
+}
+.notice { min-height: 1.5rem; }
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">2</span> Handle an expired session like a navigation</p>
+      <p><code>@login_required</code> would return a 302 that HTMX follows, swapping the login page into the enrolment panel. This decorator asks for a real navigation instead, and falls back to the normal redirect when the request is not from HTMX.</p>
+      <div class="code" data-file="catalog/decorators.py" data-lang="python">
+<pre><code class="language-python">from functools import wraps
+
+from django.contrib.auth.views import redirect_to_login
+from django.http import HttpResponse
+from django.urls import reverse
+
+
+def htmx_login_required(view):
+    """Like login_required, but gives HTMX a redirect header instead of a page."""
+
+    @wraps(view)
+    def wrapper(request, *args, **kwargs):
+        if request.user.is_authenticated:
+            return view(request, *args, **kwargs)
+
+        if request.headers.get("HX-Request") == "true":
+            response = HttpResponse(status=204)
+            response["HX-Redirect"] = f"{reverse('accounts:login')}?next={request.path}"
+            return response
+
+        return redirect_to_login(request.get_full_path())
+
+    return wrapper
+</code></pre>
+      </div>
+      <p><code>204 No Content</code> tells HTMX there is nothing to swap; <code>HX-Redirect</code> tells the browser to navigate. Without the 204, HTMX would try to swap an empty body and the user would see a button vanish.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">3</span> Write one partial that carries its own swaps</p>
+      <p>The fragment returns the seat sentence, replaces the action block out of band, and optionally updates the announcement region. Because out-of-band elements are extracted before the main swap, one response repairs three regions.</p>
+      <div class="code" data-file="templates/catalog/_enrol_state.html" data-lang="html">
+<pre><code class="language-html">{{ seats_taken }} of {{ course.capacity }} seats taken{% if seats_left %} · {{ seats_left }} left{% else %} · full{% endif %}
+&lt;div id="enrol-action" hx-swap-oob="true"&gt;
+  {% if not user.is_authenticated %}
+    &lt;a class="btn" href="{% url 'accounts:login' %}?next={{ request.path|urlencode }}"&gt;
+      Sign in to enrol
+    &lt;/a&gt;
+  {% elif my_enrollment %}
+    &lt;p class="pill pill--green"&gt;You are {{ my_enrollment.get_status_display|lower }}&lt;/p&gt;
+  {% elif seats_left %}
+    &lt;form method="post" action="{% url 'catalog:enroll' course.slug %}"
+          hx-post="{% url 'catalog:enroll' course.slug %}"
+          hx-target="#seat-line" hx-swap="innerHTML"
+          hx-disabled-elt="find button"&gt;
+      {% csrf_token %}
+      &lt;button type="submit" class="btn btn--primary"&gt;Enrol in {{ course.code }}&lt;/button&gt;
+    &lt;/form&gt;
+  {% else %}
+    &lt;button type="button" class="btn" disabled&gt;Course full&lt;/button&gt;
+  {% endif %}
+&lt;/div&gt;
+{% if message %}
+  &lt;p id="enrol-message" hx-swap-oob="innerHTML"&gt;{{ message }}&lt;/p&gt;
+{% endif %}
+</code></pre>
+      </div>
+      <p>Note what is <em>not</em> here: no <code>&lt;html&gt;</code>, no <code>{% extends %}</code>, no layout. A partial that extends <code>base.html</code> is the classic mistake — it returns a document and nests the whole site inside the panel.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">4</span> Serve the fragment and the action from one place</p>
+      <p>Replace your detail view with the function below, or keep your <code>CourseDetailView</code> and move this context into <code>get_context_data</code>. Add the seats endpoint and the updated enrol view in the same file.</p>
+      <div class="code" data-file="catalog/views.py" data-lang="python">
+<pre><code class="language-python">from django.contrib import messages
+from django.db.models import Count, Q
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_GET, require_POST
+
+from .decorators import htmx_login_required
+from .models import Course, Enrollment
+from .services import EnrollmentError, enroll_student
+
+
+def _enrol_context(request, *, slug, message=""):
+    course = get_object_or_404(
+        Course.objects.select_related("term", "department").annotate(
+            seats_taken=Count(
+                "enrollments", filter=Q(enrollments__status=Enrollment.Status.ENROLLED)
+            )
+        ),
+        slug=slug,
+        is_published=True,
+    )
+    my_enrollment = None
+    if request.user.is_authenticated:
+        my_enrollment = (
+            course.enrollments.filter(student=request.user)
+            .exclude(status=Enrollment.Status.DROPPED)
+            .first()
+        )
+    return {
+        "course": course,
+        "seats_taken": course.seats_taken,
+        "seats_left": max(course.capacity - course.seats_taken, 0),
+        "my_enrollment": my_enrollment,
+        "message": message,
+    }
+
+
+def course_detail(request, slug):
+    return render(request, "catalog/course_detail.html", _enrol_context(request, slug=slug))
+
+
+@require_GET
+def course_seats(request, slug):
+    return render(request, "catalog/_enrol_state.html", _enrol_context(request, slug=slug))
+
+
+@htmx_login_required
+@require_POST
+def enroll(request, slug):
+    course = get_object_or_404(Course, slug=slug, is_published=True)
+
+    try:
+        enroll_student(student=request.user, course=course)
+    except EnrollmentError as exc:
+        text = str(exc)
+        ok = False
+    else:
+        text = f"You are enrolled in {course.code}."
+        ok = True
+
+    if request.headers.get("HX-Request") != "true":
+        (messages.success if ok else messages.error)(request, text)
+        return redirect(course)
+
+    return render(
+        request,
+        "catalog/_enrol_state.html",
+        _enrol_context(request, slug=slug, message=text),
+    )
+</code></pre>
+      </div>
+      <p>Two queries per fragment: one for the annotated course and, for a signed-in user, one for their enrolment. The polling endpoint therefore costs two queries every fifteen seconds per open page, which is the number to watch in the logs from Chapter 11.</p>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">5</span> Split the fragment into shared partials</p>
+      <p>Three files, one source of markup. The sentence and the action block are included by both the page and the fragment; only the fragment adds the out-of-band wrapper. Create them before touching the page.</p>
+      <div class="code" data-file="templates/catalog/_seat_text.html" data-lang="html">
+<pre><code class="language-html">{{ seats_taken }} of {{ course.capacity }} seats taken{% if seats_left %} · {{ seats_left }} left{% else %} · full{% endif %}
+</code></pre>
+      </div>
+      <div class="code" data-file="templates/catalog/_enrol_action.html" data-lang="html">
+<pre><code class="language-html">{% if not user.is_authenticated %}
+  &lt;a class="btn" href="{% url 'accounts:login' %}?next={{ request.path|urlencode }}"&gt;
+    Sign in to enrol
+  &lt;/a&gt;
+{% elif my_enrollment %}
+  &lt;p class="pill pill--green"&gt;You are {{ my_enrollment.get_status_display|lower }}&lt;/p&gt;
+{% elif seats_left %}
+  &lt;form method="post" action="{% url 'catalog:enroll' course.slug %}"
+        hx-post="{% url 'catalog:enroll' course.slug %}"
+        hx-target="#seat-line" hx-swap="innerHTML"
+        hx-disabled-elt="find button"&gt;
+    {% csrf_token %}
+    &lt;button type="submit" class="btn btn--primary"&gt;Enrol in {{ course.code }}&lt;/button&gt;
+  &lt;/form&gt;
+{% else %}
+  &lt;button type="button" class="btn" disabled&gt;Course full&lt;/button&gt;
+{% endif %}
+</code></pre>
+      </div>
+      <div class="code" data-file="templates/catalog/_enrol_state.html" data-lang="html">
+<pre><code class="language-html">{% include "catalog/_seat_text.html" %}
+&lt;div id="enrol-action" hx-swap-oob="true"&gt;
+  {% include "catalog/_enrol_action.html" %}
+&lt;/div&gt;
+{% if message %}
+  &lt;p id="enrol-message" hx-swap-oob="innerHTML"&gt;{{ message }}&lt;/p&gt;
+{% endif %}
+</code></pre>
+      </div>
+      <p>Now rebuild the detail page around them. The seat paragraph keeps its identity across swaps because the polling request uses <code>hx-swap="innerHTML"</code>, which is what lets its live region announce a change.</p>
+      <div class="code" data-file="templates/catalog/course_detail.html" data-lang="html">
+<pre><code class="language-html">{% extends "base.html" %}
+{% block title %}{{ course.code }} · CampusHub{% endblock %}
+
+{% block content %}
+&lt;p&gt;{{ course.department.code }} · {{ course.term.name }}&lt;/p&gt;
+&lt;h1&gt;{{ course.code }} — {{ course.title }}&lt;/h1&gt;
+&lt;p&gt;{{ course.description }}&lt;/p&gt;
+
+&lt;dl&gt;
+  &lt;dt&gt;Credits&lt;/dt&gt;&lt;dd&gt;{{ course.credits }}&lt;/dd&gt;
+  &lt;dt&gt;Seats&lt;/dt&gt;&lt;dd&gt;{{ course.capacity }} capacity&lt;/dd&gt;
+&lt;/dl&gt;
+
+&lt;section class="enrol" aria-labelledby="enrol-heading"&gt;
+  &lt;h2 id="enrol-heading"&gt;Enrolment&lt;/h2&gt;
+
+  &lt;p id="enrol-message" role="status" aria-live="polite" class="notice"&gt;
+    {% for message in messages %}{{ message }}{% endfor %}
+  &lt;/p&gt;
+
+  &lt;p id="seat-line" aria-live="polite" aria-atomic="true"
+     hx-get="{% url 'catalog:course_seats' course.slug %}"
+     hx-trigger="every 15s"
+     hx-target="this" hx-swap="innerHTML"
+     hx-indicator="#seat-spinner"&gt;
+    {% include "catalog/_seat_text.html" %}
+  &lt;/p&gt;
+  &lt;p id="seat-spinner" class="htmx-indicator tiny" aria-hidden="true"&gt;updating seats…&lt;/p&gt;
+
+  &lt;div id="enrol-action"&gt;
+    {% include "catalog/_enrol_action.html" %}
+  &lt;/div&gt;
+&lt;/section&gt;
+
+&lt;p&gt;&lt;a href="{% url 'catalog:course_list' %}"&gt;Back to the catalogue&lt;/a&gt;&lt;/p&gt;
+{% endblock %}
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">6</span> Add the route</p>
+      <p>Put the seats URL beside the detail URL. Both use the slug converter, and neither can shadow the other because the segments differ.</p>
+      <div class="code" data-file="catalog/urls.py" data-lang="python">
+<pre><code class="language-python">from django.urls import path
+
+from . import views
+
+app_name = "catalog"
+
+urlpatterns = [
+    path("", views.course_list, name="course_list"),
+    path("&lt;slug:slug&gt;/", views.course_detail, name="course_detail"),
+    path("&lt;slug:slug&gt;/seats/", views.course_seats, name="course_seats"),
+    path("&lt;slug:slug&gt;/enroll/", views.enroll, name="enroll"),
+    path("&lt;slug:slug&gt;/edit/", views.CourseUpdateView.as_view(), name="course_update"),
+]
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">7</span> Test both shapes of the request</p>
+      <p>Four tests prove the contract: the fragment is a fragment, the HTMX path does not redirect, the plain path does, and an expired session gets a redirect header instead of a swapped page.</p>
+      <div class="code" data-file="tests/test_htmx_enrolment.py" data-lang="python">
+<pre><code class="language-python">import pytest
+from django.test import Client
+from django.urls import reverse
+
+from catalog.models import Enrollment
+
+
+@pytest.mark.django_db
+def test_seat_fragment_is_only_a_fragment(client, course):
+    response = client.get(
+        reverse("catalog:course_seats", kwargs={"slug": course.slug}),
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    assert b"seats taken" in response.content
+    assert b"&lt;html" not in response.content
+    assert b"site-header" not in response.content
+
+
+@pytest.mark.django_db
+def test_enrol_via_htmx_returns_fragment(student_client, course):
+    response = student_client.post(
+        reverse("catalog:enroll", kwargs={"slug": course.slug}),
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    assert not response.has_header("Location")
+    assert b'hx-swap-oob="true"' in response.content
+    assert Enrollment.objects.filter(course=course, status="enrolled").exists()
+
+
+@pytest.mark.django_db
+def test_enrol_without_htmx_redirects(student_client, course):
+    response = student_client.post(
+        reverse("catalog:enroll", kwargs={"slug": course.slug})
+    )
+    assert response.status_code == 302
+    assert response.url == course.get_absolute_url()
+
+
+@pytest.mark.django_db
+def test_expired_session_redirects_instead_of_swapping(client, course):
+    response = client.post(
+        reverse("catalog:enroll", kwargs={"slug": course.slug}),
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 204
+    assert "HX-Redirect" in response
+</code></pre>
+      </div>
+      <p>Run them with the rest of the suite. Then prove CSRF is still enforced, which is the test people forget and the one that catches a future <code>@csrf_exempt</code> someone adds "to fix the 403":</p>
+      <div class="code" data-file="tests/test_htmx_enrolment.py (append)" data-lang="python">
+<pre><code class="language-python">@pytest.mark.django_db
+def test_enrol_rejects_a_post_without_a_csrf_token(course, student):
+    client = Client(enforce_csrf_checks=True)
+    client.force_login(student)
+    response = client.post(
+        reverse("catalog:enroll", kwargs={"slug": course.slug}),
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 403
+</code></pre>
+      </div>
+    </div>
+
+    <div class="step">
+      <p class="step__title"><span class="step__n">8</span> Verify in a browser and with JavaScript off</p>
+      <p>Start the server, sign in as a student, and open a published course. The seat line should update without a reload within fifteen seconds of an enrolment in another tab.</p>
+      <div class="code" data-file="terminal" data-lang="bash">
+<pre><code class="language-bash">python manage.py runserver
+
+# the fragment on its own, no browser needed:
+curl -s -H 'HX-Request: true' \
+  http://127.0.0.1:8000/courses/cs101-fall-2026/seats/
+# 12 of 30 seats taken · 18 left
+# &lt;div id="enrol-action" hx-swap-oob="true"&gt; ... &lt;/div&gt;
+
+pytest tests/test_htmx_enrolment.py -q
+# 5 passed
+
+git add -A
+git commit -m "ch16: live seat counts and progressive inline enrolment with htmx"
+</code></pre>
+      </div>
+      <p>Then the check that matters most. Disable JavaScript, reload the course page, and press Enrol. The page should do a normal form POST, redirect back, and show the confirmation from the messages framework. If it fails, the form's <code>action</code> or <code>method</code> is missing and the feature only ever existed in an attribute.</p>
+    </div>
+  </div>
+
+  <p><strong>Definition of done for v1.6:</strong> the seat count refreshes without a reload; an enrolment updates the count, the button and the announcement without a navigation; the same enrolment works with JavaScript disabled; an expired session navigates to the login page instead of rendering it inside the panel; and the five tests above pass alongside the existing suite.</p>
+</section>
+
+<section class="further">
+  <h2>Further reading</h2>
+  <ul>
+    <li><a href="https://htmx.org/docs/">HTMX documentation</a> — read the attributes reference end to end once; the swap and trigger tables are the whole library.</li>
+    <li><a href="https://hypermedia.systems/">Hypermedia Systems</a> — the free book behind HTMX. Chapters 1–3 make the architectural argument properly.</li>
+    <li><a href="https://htmx.org/essays/hypermedia-driven-applications/">Hypermedia-Driven Applications</a> — the short essay to cite when someone asks why you are not using React.</li>
+    <li><a href="https://docs.djangoproject.com/en/5.2/ref/csrf/">Django docs — Cross Site Request Forgery protection</a> — the exact rules for where the token may come from.</li>
+    <li><a href="https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/ARIA_Live_Regions">MDN — ARIA live regions</a> — short, and the reason <code>role="status"</code> is not decoration.</li>
+    <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS">MDN — Cross-Origin Resource Sharing</a> — read it once so "it works in Postman" never convinces you again.</li>
+  </ul>
+</section>
+
+<footer class="lesson-foot">
+  <p>Self-check: you can explain every item under Learning objectives without notes.</p>
+  <button data-complete="16-frontend-integration-with-htmx">Mark chapter complete</button>
+</footer>
